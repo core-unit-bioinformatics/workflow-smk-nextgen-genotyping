@@ -35,37 +35,34 @@ KARYOSCOPE_RESULTS_DIR = DIR_RES.joinpath("karyotyping", "karyoscope")
 
 # Reference values: the expected share of every label (chromosome, arm, band,
 # bin) in a normal genome; copies = expected copies x sample share / expected
-# share. Set via karyoscope.reference_values, default:
-# workflow/resources/karyoscope/reference_values.<database>.tsv
+# share. Default file (in the repo, so it is committed with the workflow):
+#   workflow/resources/karyoscope/reference_values.<database>.tsv
+# or karyoscope.reference_values: <path>.
 #
-# The default file for HKS_CHM13v2_karyo is derived from 8 unrelated normal
-# genomes of the 1000 Genomes 30x WGS data (NYGC, Illumina NovaSeq 2x150, ENA
-# PRJEB31736/PRJEB36890), a random 10 M read pairs (~1x) each:
-#   NA12891 (M) / NA12892 (F)  CEU, Utah, European ancestry
-#   NA19239 (M) / NA19238 (F)  YRI, Yoruba, Nigeria
-#   HG00512 (M) / HG00513 (F)  CHS, Southern Han Chinese
-#   HG00731 (M) / HG00732 (F)  PUR, Puerto Rico
-# Autosomes come from all 8, chrX from the 4 females, chrY from the 4 males.
-# The file's header lines name the database and the samples it was made from.
+# The default file is derived from the reference genome itself (T2T-CHM13v2.0,
+# local_ref/karyoscope/sources/chm13v2.0.fa.gz, the FASTA the database is
+# built from): the genome is cut into error-free reads (150 bp every 75 bp,
+# exactly 2x coverage everywhere), annotated like a sample, and the share of
+# every label is taken as expected value. CHM13 is haploid (one copy of each
+# autosome, X and the HG002 Y), so its shares equal those of a diploid genome
+# with 2 autosome and 2 X copies; one Y copy is half its Y share.
+# If the file is missing, the workflow creates it (rules
+# simulate_karyoscope_reference_reads ... create_karyoscope_reference_values);
+# without the FASTA it stops with download instructions. To create it anew
+# (other database, other bin size), delete the file and run again.
 #
-# To create another reference set (e.g. after building a new database, or with
-# other samples):
-#   1. on a machine with internet, get the reads, e.g.
-#        bash workflow/scripts/karyoscope/fetch_reference_reads.sh OUTDIR \
-#            [READ_PAIRS] [SAMPLE ...]
-#      (writes the FASTQs and a sample sheet); include females and males
-#   2. run this workflow on them in its own working directory with
-#        --config tools=karyoscope karyo-reference-samples=<all their names>
-#   3. check SAMPLES.chromosome_dosage.tsv (sexes as expected, autosomes ~2)
-#   4. copy results/karyotyping/karyoscope/SAMPLES.reference_values.tsv to
-#        workflow/resources/karyoscope/reference_values.<database>.tsv
-# Details: docs/karyoscope/README_karyoscope.md, "Reference values".
+# Alternative baseline: normal samples of the run (karyoscope.reference_samples
+# or --config karyo-reference-samples=A,B,C), e.g. matched normals; their
+# reference values are written to SAMPLES.reference_values.tsv and can be used
+# as file. Details: docs/karyoscope/README.md, "Reference values".
 KARYOSCOPE_REFERENCE_VALUES = pathlib.Path(
     _KS_CONFIG.get("reference_values")
     or pathlib.Path(workflow.basedir).joinpath(
         "resources", "karyoscope", f"reference_values.{KARYOSCOPE_DB_ID}.tsv"
     )
 )
+KARYOSCOPE_REFERENCE_GENOME = KARYOSCOPE_SOURCES_DIR.joinpath("chm13v2.0.fa.gz")
+KARYOSCOPE_REFERENCE_PROC = DIR_PROC.joinpath("40-karyotyping", "10_karyoscope", "ks_ref")
 
 # feature sets the summary needs for its dosage tables
 KARYOSCOPE_BINS_SET = f"bins_{KARYOSCOPE_BIN_SIZE_MB}mb"
@@ -191,6 +188,7 @@ if not KARYOSCOPE_BINS_SETS:
 
 
 # where the copy numbers' baseline comes from
+KARYOSCOPE_MAKE_REFERENCE = False
 if KARYOSCOPE_REFERENCE_SAMPLES:
     KARYOSCOPE_REFERENCE_VALUES_INPUT = []
     logout(
@@ -201,12 +199,32 @@ if KARYOSCOPE_REFERENCE_SAMPLES:
 elif KARYOSCOPE_REFERENCE_VALUES.is_file():
     KARYOSCOPE_REFERENCE_VALUES_INPUT = [KARYOSCOPE_REFERENCE_VALUES]
     logout(f"KaryoScope baseline: reference values {KARYOSCOPE_REFERENCE_VALUES}")
-else:
-    KARYOSCOPE_REFERENCE_VALUES_INPUT = []
+elif KARYOSCOPE_REFERENCE_GENOME.is_file() or KARYOSCOPE_DB_STATE == "build":
+    # created from the reference genome (downloaded with the database build)
+    KARYOSCOPE_REFERENCE_VALUES_INPUT = [KARYOSCOPE_REFERENCE_VALUES]
+    KARYOSCOPE_MAKE_REFERENCE = True
     logout(
-        f"WARNING: no KaryoScope reference values ({KARYOSCOPE_REFERENCE_VALUES}) and "
-        "no reference_samples: copies are relative to the median of this run's samples"
+        f"KaryoScope baseline: reference values {KARYOSCOPE_REFERENCE_VALUES} are "
+        f"missing and will be created from {KARYOSCOPE_REFERENCE_GENOME}"
     )
+else:
+    err_msg = (
+        f"Error: no KaryoScope reference values ({KARYOSCOPE_REFERENCE_VALUES}) and no "
+        f"reference genome to create them from ({KARYOSCOPE_REFERENCE_GENOME}).\n"
+        "Download the genome on a machine with internet access:\n"
+        f"    curl -L -o chm13v2.0.fa.gz \"{KARYOSCOPE_SOURCES['chm13v2.0.fa.gz'][0]}\"\n"
+        f"copy it to {KARYOSCOPE_REFERENCE_GENOME} and start the workflow again "
+        "(or set karyoscope.reference_samples to normal samples of this run)."
+    )
+    logerr(err_msg)
+    raise FileNotFoundError(err_msg)
+
+# feature sets with dosage tables, as far as the database has them: the
+# reference values always cover all of them, whatever this run annotates
+KARYOSCOPE_REFERENCE_SETS = [
+    fs for fs in (_KS_AVAILABLE_SETS if _KS_AVAILABLE_SETS is not None else KARYOSCOPE_FEATURE_SETS)
+    if fs in ("chromosome", "cytoband") or fs.startswith("bins_")
+]
 
 
 # cohort tables the summary writes for these feature sets
@@ -342,6 +360,116 @@ else:
         shell:
             "bash {params.script} '{params.db_root}' '{params.db_id}' '{params.sha256}'"
                 " '{params.feature_sets}' '{output.ready}' 2>&1 | tee {log}"
+
+
+# reference values from the reference genome (only if the file is missing)
+
+if KARYOSCOPE_MAKE_REFERENCE:
+
+    rule simulate_karyoscope_reference_reads:
+        """
+        Cut the reference genome into error-free reads (150 bp every 75 bp,
+        2x coverage, chrM and reads with N skipped) as an ideal normal sample.
+        """
+        input:
+            genome = KARYOSCOPE_REFERENCE_GENOME
+        output:
+            reads = temp(KARYOSCOPE_REFERENCE_PROC.joinpath("CHM13_simulated.fq.gz"))
+        log:
+            DIR_LOG.joinpath("40-karyotyping", "10_karyoscope", "ks_ref", "simulate.log")
+        benchmark:
+            DIR_RSRC.joinpath("40-karyotyping", "10_karyoscope", "ks_ref", "simulate.rsrc")
+        container:
+            KARYOSCOPE_CONTAINER
+        threads: CPU_LOW
+        resources:
+            mem_mb=lambda wildcards, attempt: 4096 * attempt,
+            time_hrs=lambda wildcards, attempt: 4 * attempt
+        params:
+            script = get_script("karyoscope_simulate_reads.py")
+        shell:
+            "python3 {params.script} --fasta {input.genome} --read-length 150 --step 75"
+                " --output {output.reads} &> {log}"
+
+
+    rule annotate_karyoscope_reference:
+        """Annotate the simulated reads with the dosage feature sets."""
+        input:
+            reads = rules.simulate_karyoscope_reference_reads.output.reads,
+            db_ready = ancient(KARYOSCOPE_DB_READY)
+        output:
+            annot_dir = temp(directory(KARYOSCOPE_REFERENCE_PROC.joinpath("annot")))
+        log:
+            DIR_LOG.joinpath("40-karyotyping", "10_karyoscope", "ks_ref", "annotate.log")
+        benchmark:
+            DIR_RSRC.joinpath("40-karyotyping", "10_karyoscope", "ks_ref", "annotate.rsrc")
+        container:
+            KARYOSCOPE_CONTAINER
+        threads: CPU_MEDIUM
+        resources:
+            mem_mb=lambda wildcards, attempt: (24 * 1024) * attempt,
+            time_hrs=lambda wildcards, attempt: 24 * attempt
+        params:
+            feature_sets = " ".join(f"--feature-set {fs}" for fs in KARYOSCOPE_REFERENCE_SETS),
+            db_root = KARYOSCOPE_DB_ROOT,
+            db_id = KARYOSCOPE_DB_ID
+        shell:
+            "mkdir -p {output.annot_dir} && "
+            "karyoscope annotate -i {input.reads} -o {output.annot_dir}"
+                " --db {params.db_id} --db-root {params.db_root} {params.feature_sets}"
+                " --no-keep-presmoothed --no-preserve-order"
+                " --threads {threads} &> {log}"
+
+
+    rule summarize_karyoscope_reference:
+        """Sum the annotated bp per label of the simulated reads."""
+        input:
+            annot_dir = rules.annotate_karyoscope_reference.output.annot_dir
+        output:
+            table = KARYOSCOPE_REFERENCE_PROC.joinpath("CHM13_simulated.composition.tsv")
+        log:
+            DIR_LOG.joinpath("40-karyotyping", "10_karyoscope", "ks_ref", "summarize.log")
+        container:
+            KARYOSCOPE_CONTAINER
+        threads: CPU_LOW
+        resources:
+            mem_mb=lambda wildcards, attempt: 2048 * attempt,
+            time_hrs=lambda wildcards, attempt: 12 * attempt
+        params:
+            script = get_script("karyoscope_summarize.py"),
+            db_id = KARYOSCOPE_DB_ID,
+            feature_sets = ",".join(KARYOSCOPE_REFERENCE_SETS)
+        shell:
+            "python3 {params.script} sample --sample CHM13_simulated"
+                " --annot-dir {input.annot_dir} --database {params.db_id}"
+                " --feature-sets {params.feature_sets} --threads {threads}"
+                " --output {output.table} &> {log}"
+
+
+    localrules: create_karyoscope_reference_values
+
+
+    rule create_karyoscope_reference_values:
+        """
+        Turn the simulated reads' composition into the reference values file
+        (in the repo: commit it, so later runs and other servers reuse it).
+        """
+        input:
+            table = rules.summarize_karyoscope_reference.output.table
+        output:
+            reference_values = KARYOSCOPE_REFERENCE_VALUES
+        log:
+            DIR_LOG.joinpath("40-karyotyping", "10_karyoscope", "ks_ref", "reference_values.log")
+        container:
+            KARYOSCOPE_CONTAINER
+        params:
+            script = get_script("karyoscope_summarize.py"),
+            db_id = KARYOSCOPE_DB_ID
+        shell:
+            "python3 {params.script} reference --composition {input.table}"
+                " --database {params.db_id} --output {output.reference_values}"
+                " --source 'simulated reads from T2T-CHM13v2.0 (150 bp every 75 bp)'"
+                " &> {log}"
 
 
 # per-sample annotation and summary

@@ -22,8 +22,8 @@ The database (`HKS_CHM13v2_karyo`) is built by the workflow itself, see [Databas
 | `karyoscope_fetch_source.sh` | `workflow/scripts/karyoscope/` (download one build source) |
 | `karyoscope_build_db.sh` | `workflow/scripts/karyoscope/` (build the database) |
 | `karyoscope_feature_beds.py` | `workflow/scripts/karyoscope/` (arm level for the cytobands, bins) |
-| `fetch_reference_reads.sh` | `workflow/scripts/karyoscope/` (not run by the workflow: download reference genomes' reads) |
-| `reference_values.HKS_CHM13v2_karyo.tsv` | `workflow/resources/karyoscope/` (made once, see [Reference values](#reference-values)) |
+| `karyoscope_simulate_reads.py` | `workflow/scripts/karyoscope/` (reference genome → error-free reads) |
+| `reference_values.HKS_CHM13v2_karyo.tsv` | `workflow/resources/karyoscope/` (created by the workflow on the first run, then committed; see [Reference values](#reference-values)) |
 | `README.md` | `docs/karyoscope/README.md` (this file) |
 
 KaryoScope is wired in through `15-init/05_tools.smk` (`RUN_KARYOSCOPE`), `00_modules.smk`
@@ -38,6 +38,9 @@ first run only (database not present):
 database already present (folder or tarball in local_ref/karyoscope/):
   prepare_karyoscope_database  local rule: register, check the feature sets
                                (no job at all once the database is registered and marked ready)
+first run only (no reference values file):
+  simulate_karyoscope_reference_reads, annotate_/summarize_karyoscope_reference,
+  create_karyoscope_reference_values   reference genome -> reference values file
 
 per sample (FASTQ, downsampled):
   run_karyoscope_annotate      one smoothed BED per FASTQ and feature set
@@ -125,10 +128,9 @@ Where the expected shares come from, in order of preference:
 1. `karyoscope.reference_samples` (or `--config karyo-reference-samples=A,B,C`): normal
    samples in the same run, e.g. matched normals.
 2. The reference values file (`karyoscope.reference_values`, default
-   `workflow/resources/karyoscope/reference_values.<database>.tsv`), derived once from
-   public normal genomes, see [Reference values](#reference-values).
-3. Neither: the median of all samples of the run, with a warning. Then the copies only say
-   "relative to this cohort", and alterations shared by many samples partly cancel out.
+   `workflow/resources/karyoscope/reference_values.<database>.tsv`), derived from the
+   reference genome itself, see [Reference values](#reference-values). If it is missing,
+   the workflow creates it.
 
 Limits: tumour purity and subclonality dilute the signal (50 % tumour cells and one lost
 arm give ~1.5 copies instead of 1); copy-neutral loss of heterozygosity is invisible (counts
@@ -171,82 +173,47 @@ shows where within an arm the change starts and ends.
 
 ## Reference values
 
-The expected share of every label (chromosome, arm, band, bin) can't be computed from the
-reference sequence alone: how many of a region's k-mers end up with exactly that label
-depends on its repeats, duplications and on how real reads behave. So it's measured once on
-real sequencing data of normal genomes, and stored as
-`workflow/resources/karyoscope/reference_values.<database>.tsv`. Every later run uses it,
-so copies don't depend on what else is in the run.
+The expected share of every label (chromosome, arm, band, bin) for a normal genome. It
+can't be read from the database (which stores each k-mer once, however often it occurs in
+the genome), so the workflow measures it on the reference genome itself:
 
-The file is tied to the database (`# database:` line). After building a new database (e.g.
-another bin size), derive it again.
+1. `simulate_karyoscope_reference_reads`: cut T2T-CHM13v2.0
+   (`local_ref/karyoscope/sources/chm13v2.0.fa.gz`, the FASTA the database is built from)
+   into error-free reads, 150 bp every 75 bp, i.e. exactly 2× coverage everywhere (chrM and
+   reads containing N skipped; ~41 M reads)
+2. `annotate_karyoscope_reference`, `summarize_karyoscope_reference`: annotate and
+   summarize them like a sample, with every dosage feature set the database has
+   (`chromosome`, `cytoband`, `bins_*`)
+3. `create_karyoscope_reference_values`: write the shares as
+   `workflow/resources/karyoscope/reference_values.<database>.tsv`
 
-### Deriving them (once per database)
+CHM13 is haploid (one copy of every autosome, X, and the HG002 Y). Only proportions count,
+so its shares equal those of a diploid genome with 2 autosome and 2 X copies; the
+expectation for one Y copy is half its Y share.
 
-Reference genomes: 8 unrelated individuals from the 1000 Genomes 30x data (NYGC, Illumina
-NovaSeq 2×150), 4 female and 4 male, 4 populations:
+At startup the workflow checks, in this order: `reference_samples` set → use those; the
+reference values file exists → use it; the genome FASTA exists (or the database is being
+built, which downloads it) → create the file first; otherwise stop with the download command
+for the FASTA.
 
-| Sample | Sex | Population |
-|---|---|---|
-| NA12891 / NA12892 | M / F | CEU (Utah, European ancestry) |
-| NA19239 / NA19238 | M / F | YRI (Yoruba, Nigeria) |
-| HG00512 / HG00513 | M / F | CHS (Southern Han Chinese) |
-| HG00731 / HG00732 | M / F | PUR (Puerto Rico) |
+The file sits in the repo (next to `containers/`, `rules/`, `scripts/`), so **commit it**
+after the first run: later runs and other servers use it without recreating it. It is tied
+to the database (`# database:` line); for another database or bin size, delete it and run
+again.
 
-Several individuals from several populations average out individual variation; both sexes
-are needed for the X and Y values.
+**What the simulation doesn't contain:** sequencing errors, GC bias and individual variation
+(e.g. the very variable satellite and rDNA arrays on the acrocentric short arms). Real
+samples have all of these, so their copies can deviate slightly from 2 in some places. Whole
+chromosomes and arms should be close; to check single bands and bins, run a few known
+normal samples and look at how far they deviate.
 
-**1. On a machine with internet**, get a random 10 million read pairs (~1× coverage) per
-sample from ENA:
-
-```bash
-# needs seqtk (conda install -c bioconda seqtk); http if https to ENA is blocked
-ENA_PROTOCOL=http bash workflow/scripts/karyoscope/fetch_reference_reads.sh karyoscope_reference_reads
-# optional: read pairs and own sample list
-# bash .../fetch_reference_reads.sh OUTDIR 10000000 NA12891 NA12892 ...
-```
-
-This writes `<sample>_R1.fq.gz` / `_R2.fq.gz` (~300 MB each) and
-`sample_sheet_reference.tsv`. The 30x data were submitted as position-sorted CRAMs, and
-ENA's FASTQs keep that order, so the first reads would all be chr1. The script therefore
-streams each FASTQ completely (~13 GB per mate, ~215 GB for all 8) and keeps a random
-fraction with `seqtk sample` (same seed for R1 and R2, so the pairs stay together); only
-the subsample is written to disk. This takes hours: run it in `screen`/`tmux`, several
-samples in parallel (one call per sample or pair; rebuild the sample sheet afterwards). An
-interrupted run continues where it stopped: finished samples and finished mate files are
-kept.
-
-**2. Copy them to the server** and replace the local folder in the sample sheet's paths
-with the folder on the server:
-
-```bash
-rsync -P karyoscope_reference_reads/ <server>:/path/to/karyoscope_reference_reads/
-# on the server:
-sed -i 's|<local folder printed by the script>|/path/to/karyoscope_reference_reads|g' \
-    /path/to/karyoscope_reference_reads/sample_sheet_reference.tsv
-```
-
-**3. Run the workflow** with these samples as reference samples, in its own working
-directory:
-
-```bash
-snakemake -d <reference_wd> ... --config samples=/path/to/karyoscope_reference_reads/sample_sheet_reference.tsv \
-    tools=karyoscope \
-    karyo-reference-samples=NA12891,NA12892,NA19239,NA19238,HG00512,HG00513,HG00731,HG00732 \
-    ... "$BIND"
-```
-
-**4. Check** `results/karyotyping/karyoscope/SAMPLES.chromosome_dosage.tsv`: 4 × `XX`,
-4 × `XY`, all autosomes ~2.0 copies (they're compared with their own median, so this mainly
-catches an outlier sample). Then copy the reference values into the repo and commit them:
-
-```bash
-cp <reference_wd>/results/karyotyping/karyoscope/SAMPLES.reference_values.tsv \
-   workflow/resources/karyoscope/reference_values.HKS_CHM13v2_karyo.tsv
-```
-
-From then on every run without `reference_samples` uses this file; the log says
-`KaryoScope baseline: reference values ...`.
+**Alternative: normal samples as reference.** Set `karyoscope.reference_samples` (or
+`--config karyo-reference-samples=A,B,C`) to normal samples of the run, e.g. matched
+normals, or public normal genomes. Autosomes then come from all of them, chrX from the
+females, chrY from the males; the values used are written to `SAMPLES.reference_values.tsv`,
+which can also serve as `karyoscope.reference_values` for later runs. Downsampled normal
+genomes (e.g. 1000 Genomes samples already on the cluster) can be added to the sample sheet
+for that.
 
 ## Database
 

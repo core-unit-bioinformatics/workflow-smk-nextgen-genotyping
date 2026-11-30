@@ -102,6 +102,14 @@ def parse_args():
         help="comma-separated normal samples of this run to use as reference "
         "(overrides --reference-values)",
     )
+    ref = sub.add_parser(
+        "reference", help="reference values from the reads simulated from the genome"
+    )
+    ref.add_argument("--composition", required=True, type=pathlib.Path)
+    ref.add_argument("--database", required=True, help="KaryoScope database id")
+    ref.add_argument("--output", required=True, type=pathlib.Path)
+    ref.add_argument("--source", default="simulated reads from the reference genome")
+
     coh.add_argument(
         "--max-deviation",
         type=float,
@@ -695,11 +703,43 @@ def summarize_cohort(args):
         warn("no 'bins_*' set annotated: skipping bin dosage")
 
 
+def reference_from_genome(args):
+    """Write reference values from the haploid reference genome's simulated reads.
+
+    The genome has one copy of every chromosome, so its shares (relative to
+    the autosomes) equal those of a diploid genome with two autosome and two X
+    copies; one Y copy of a diploid male is half its Y share.
+    """
+    data = read_sample_tables([args.composition])
+    if len(data) != 1:
+        raise ValueError(f"{args.composition}: expected exactly one sample")
+    per_set = next(iter(data.values()))
+    shares = sample_shares(per_set, list(per_set))
+    expected = {}
+    for table, labels in shares.items():
+        for label, share in labels.items():
+            chrom = label_chrom(table, label)
+            if chrom is None:
+                continue
+            if chrom == CHR_Y:
+                expected.setdefault(table, {})[label] = (share / 2, 1, 1)
+            else:
+                expected.setdefault(table, {})[label] = (share, 2, 1)
+    for table in (CHROMOSOME_SET, ARM_TABLE, CYTOBAND_SET):
+        if table not in expected:
+            warn(f"no '{table}' values: the composition lacks its feature set")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    write_expectations(args.output, expected, args.database, args.source)
+    print(f"[summarize] reference values written to {args.output}", file=sys.stderr)
+
+
 def main():
     """Dispatch to the chosen subcommand."""
     args = parse_args()
     if args.command == "sample":
         summarize_sample(args)
+    elif args.command == "reference":
+        reference_from_genome(args)
     else:
         summarize_cohort(args)
 
