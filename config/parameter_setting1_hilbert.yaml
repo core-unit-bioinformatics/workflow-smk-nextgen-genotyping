@@ -74,7 +74,7 @@ karyo-features: ""
 # KaryoScope (read-level k-mer annotation)
 karyoscope:
   # local .sif, or a registry URI Snakemake pulls itself (oras://..., server with internet)
-  container: /path/to/containers/karyoscope_2.3.0.sif
+  container: /gpfs/project/projects/medbioinf/projects/cubi/projects/nextgen-genotyping/workdirs/wd/input_data/karyoscope_2.3.0.sif
   # database id in local_ref/karyoscope/; built by the workflow if not present
   database: HKS_CHM13v2_karyo_v2
   # optional: checked when a hand-copied tarball <database>.tar.gz is found
