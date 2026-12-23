@@ -229,8 +229,7 @@ not public yet, shared on request; **do not redistribute it and keep its files o
 repo**): band coordinates on CHM13 with a category (subtelomeric, interstitial,
 pericentromeric, centromeric, acrocentric) and the hierarchy band → band group →
 chromosome. The workflow rebuilds this set from their two text files, in the same database
-as the other sets, so one annotate pass gives all of them. (The previous
-`HKS_CHM13v2_karyo` used the public T2T cytobands with an added arm level.)
+as the other sets, so one annotate pass gives all of them.
 
 At startup, the workflow checks `local_ref/karyoscope/`:
 
@@ -305,9 +304,8 @@ scratch directory for HKS's external-memory mode (~6× less memory, ~1.4× the t
 On a server with internet, steps 3 and 4 are enough: the public sources are downloaded
 automatically.
 
-Older databases (`HKS_CHM13v2_karyo`, `HKS_human_CHM13_v2`) can stay in
-`local_ref/karyoscope/` (they're simply not used) or be deleted, together with their entry in
-`installed.json`. To use it anyway, set
+The official `HKS_human_CHM13_v2` can stay in `local_ref/karyoscope/` (it's simply not used)
+or be deleted, together with its entry in `installed.json`. To use it anyway, set
 `database: HKS_human_CHM13_v2` and `default_features: "chromosome,gene"` (arm, band and bin
 tables are then skipped).
 

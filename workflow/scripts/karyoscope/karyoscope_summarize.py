@@ -44,7 +44,7 @@ ARM_TABLE = "arm"
 X_COPY_TOLERANCE = 0.25
 Y_PRESENT_COPIES = 0.5
 Y_ABSENT_COPIES = 0.1
-# Rough values (ppm of autosomal bp, chromosome set of HKS_CHM13v2_karyo) for a
+# Rough values (ppm of autosomal bp, chromosome set of HKS_CHM13v2_karyo_v2) for a
 # first sex call before reference values exist: only used to sort reference
 # samples into females (chrX values) and males (chrY values), and as fallback
 # when the reference has no female or no male.
@@ -53,11 +53,10 @@ BOOTSTRAP_Y_PRESENT_PPM = 1000.0
 BOOTSTRAP_Y_ABSENT_PPM = 500.0
 ARMS = [f"{c.removeprefix('chr')}{arm}" for c in CHROMOSOMES for arm in "pq"]
 
-# cytoband labels: chromosome node "1", band group "1p36", band "1p36.33"
-# (chromosome without the "chr" prefix; an arm node "1p" is matched too, but the
-# KaryoScope authors' hierarchy has none). An arm's bp are the sum of its band
-# and band-group labels; k-mers resolved only to the chromosome node count for
-# the chromosome's autosomal bp, but for no arm.
+# cytoband labels (KaryoScope authors' hierarchy): chromosome node "1", band
+# group "1p36", band "1p36.33" (chromosome without the "chr" prefix). An arm's
+# bp are the sum of its band and band-group labels; k-mers resolved only to the
+# chromosome node count for the chromosome's autosomal bp, but for no arm.
 CYTOBAND_RE = re.compile(r"^(\d+|X|Y)(?:([pq])([\d.]*))?$")
 # bin labels: chr1_0_1000000
 BIN_RE = re.compile(r"^(chr(?:\d+|X|Y))_(\d+)_(\d+)$")
