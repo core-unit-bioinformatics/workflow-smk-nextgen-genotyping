@@ -67,25 +67,34 @@ assembly_aliases:
 graph_type: "vcf"
 
 # KaryoScope feature sets to annotate IN ADDITION to the defaults
-# (chromosome, gene, cytoband, bins_1mb). Available in HKS_CHM13v2_karyo: region
-# (comma-separated, empty = none)
+# (karyoscope.default_features). Comma-separated, empty = none.
 # This can also be set via --config karyo-features=... on the CLI instead
 karyo-features: ""
 
 # KaryoScope (read-level k-mer annotation)
 karyoscope:
   # local .sif, or a registry URI Snakemake pulls itself (oras://..., server with internet)
-  container: /gpfs/project/projects/medbioinf/projects/cubi/projects/nextgen-genotyping/workdirs/wd/input_data/karyoscope_2.3.0.sif
+  container: /path/to/containers/karyoscope_2.3.0.sif
   # database id in local_ref/karyoscope/; built by the workflow if not present
-  database: HKS_CHM13v2_karyo
-  # checked when a hand-copied tarball is found in local_ref/karyoscope/
+  database: HKS_CHM13v2_karyo_v2
+  # optional: checked when a hand-copied tarball <database>.tar.gz is found
   database_sha256: ""
+  # always-annotated feature sets; the summary needs chromosome (chromosome
+  # dosage, sex), cytoband (arm and band dosage) and bins_1mb (bin dosage)
+  default_features: "chromosome,gene,cytoband,bins_1mb"
+  # bin size of the bins_<N>mb feature set (database build only)
+  bin_size_mb: 1
   # keep the large per-read BEDs after summarizing (false = temp())
   keep_read_annotations: true
-  # samples whose median is the baseline for all ratios (default: all samples);
-  # for tumour cohorts, list normal samples here
+  # baseline for the copy numbers: normal samples of this run (e.g. matched
+  # normals); also --config karyo-reference-samples=A,B. Empty: use the
+  # reference values file below
   reference_samples: ""
-  # flag a ratio to the reference median that deviates by more than this
+  # expected values of normal genomes (see "Reference values"); default:
+  # workflow/resources/karyoscope/reference_values.<database>.tsv
+  # reference_values: /path/to/reference_values.tsv
+  # flag copies that deviate from the expected copies by more than this
+  # fraction (0.2: autosomes below 1.6 or above 2.4)
   max_deviation: 0.2
 
 # Maximum total temp disk space (in MB) the workflow may use at once
