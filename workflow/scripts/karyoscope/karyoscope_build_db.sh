@@ -5,8 +5,13 @@
 #   chromosome  one label per chromosome (karyoscope recipe)
 #   region      p_arm / q_arm and centromeric satellites (karyoscope recipe)
 #   gene        exon / intron / intergenic, RefSeq (karyoscope recipe)
-#   cytoband    cytogenetic bands, hierarchy band -> band group -> arm -> chromosome
+#   cytoband    cytogenetic bands as defined by the KaryoScope authors (unpublished,
+#               shared on request), hierarchy band -> band group -> chromosome
 #   bins_<N>mb  fixed-size bins, labels chr1_0_1000000, ...
+#
+# Sources in SRC_DIR: chm13v2.0.fa.gz, chm13v2.0.cenSatv2.1.bed, CHM13.gtf.gz
+# (public) and chm13v2.0_cytoband_categories.tsv, chm13v2.0_cytoband.hierarchy.txt
+# (from the authors' HKS_human_CHM13_cytoband database).
 #
 # Runs inside the KaryoScope container (karyoscope, hks, samtools, bgzip) and
 # needs ~80 GB RAM at k=31 (or set MEM_GIGAS low and EXTERNAL_MEMORY to a dir).
@@ -78,11 +83,11 @@ karyoscope prep-bed gff-gene --input "${src_dir}/CHM13.gtf.gz" \
     --lengths CHM13.fasta.gz.fai --seqid-map refseq_to_chr.tsv \
     --output gene.bed --hierarchy gene.tsv --colors gene.colors.tsv --force
 
-log "cytoband (with arm level)"
-karyoscope prep-bed cytoband --input "${src_dir}/chm13v2.0_cytobands_allchrs.bed" \
-    --lengths CHM13.fasta.gz.fai --output cytoband.bed --hierarchy cytoband.tsv \
-    --colors cytoband.colors.tsv --force
-python3 "${feature_beds}" arms --hierarchy cytoband.tsv --colors cytoband.colors.tsv
+log "cytoband (band definition of the KaryoScope authors)"
+python3 "${feature_beds}" cytoband \
+    --categories "${src_dir}/chm13v2.0_cytoband_categories.tsv" \
+    --hierarchy-in "${src_dir}/chm13v2.0_cytoband.hierarchy.txt" \
+    --lengths CHM13.fasta.gz.fai --output cytoband.bed --hierarchy cytoband.tsv
 
 log "${bins_name}"
 python3 "${feature_beds}" bins --fai CHM13.fasta.gz.fai --bin-size "${bin_size_bp}" \
@@ -95,7 +100,7 @@ if [[ -n "${external_memory}" ]]; then
 fi
 cat > build.yaml <<EOF
 id: ${db_id}
-version: "1.0.0"
+version: "2.0.0"
 sequence: CHM13.fasta.gz
 kmer: { s: 31 }
 build: { threads: ${threads}, mem_gigas: ${mem_gigas}${external_line} }
@@ -119,7 +124,6 @@ feature_sets:
   - name: cytoband
     bed: cytoband.bed
     hierarchy: cytoband.tsv
-    colors: cytoband.colors.tsv
     background: null
   - name: ${bins_name}
     bed: bins.bed

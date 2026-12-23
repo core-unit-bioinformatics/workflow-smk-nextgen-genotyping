@@ -17,7 +17,7 @@ def karyoscope_list(value):
 
 
 KARYOSCOPE_CONTAINER = str(_KS_CONFIG.get("container", "") or "")
-KARYOSCOPE_DB_ID = str(_KS_CONFIG.get("database", "HKS_CHM13v2_karyo"))
+KARYOSCOPE_DB_ID = str(_KS_CONFIG.get("database", "HKS_CHM13v2_karyo_v2"))
 KARYOSCOPE_DB_SHA256 = str(_KS_CONFIG.get("database_sha256", "") or "")
 KARYOSCOPE_BIN_SIZE_MB = int(_KS_CONFIG.get("bin_size_mb", 1))
 KARYOSCOPE_KEEP_READ_ANNOTATIONS = bool(_KS_CONFIG.get("keep_read_annotations", True))
@@ -96,13 +96,29 @@ KARYOSCOPE_SOURCES = {
         # Nov 2026 (MD5 b8d2cf659c44bf3773e9dcaa875ac4a1 as in NCBI's md5checksums.txt)
         "a72e1bc4a219b35cdde0f56c3a1333c4137e72e751390dfe30e2046ef115863e",
     ),
-    # Cytogenetic bands of CHM13 from the T2T consortium (BED: chrom, start, end,
-    # band name such as p36.33, Giemsa stain): the light/dark band pattern seen
-    # under the microscope, with positions on CHM13. Source of the 'cytoband'
-    # feature set; the arms (p/q) come from the band names.
-    "chm13v2.0_cytobands_allchrs.bed": (
-        "https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/annotation/chm13v2.0_cytobands_allchrs.bed",  # noqa: E501
-        "",
+    # Cytogenetic bands of CHM13 as defined by the KaryoScope authors (not
+    # public yet, shared on request; do not redistribute): coordinates of every
+    # band (1p36.33) and band group (1p36) with a category (subtelomeric,
+    # interstitial, pericentromeric, centromeric, acrocentric), and the
+    # hierarchy band -> band group -> chromosome. Source of the 'cytoband'
+    # feature set. Not downloadable: taken from their HKS_human_CHM13_cytoband
+    # database, see KARYOSCOPE_SOURCE_HINTS.
+    "chm13v2.0_cytoband_categories.tsv": ("", ""),
+    "chm13v2.0_cytoband.hierarchy.txt": ("", ""),
+}
+
+# where to get the source files that cannot be downloaded
+_KS_AUTHOR_DB = "HKS_human_CHM13_cytoband"
+_KS_AUTHOR_HINT = (
+    f"It is part of the {_KS_AUTHOR_DB} database of the KaryoScope authors "
+    "(unpublished, ask the authors). After unpacking it:\n    cp {} <target below>"
+)
+KARYOSCOPE_SOURCE_HINTS = {
+    "chm13v2.0_cytoband_categories.tsv": _KS_AUTHOR_HINT.format(
+        f"{_KS_AUTHOR_DB}/chm13v2.0_cytoband_categories.tsv"
+    ),
+    "chm13v2.0_cytoband.hierarchy.txt": _KS_AUTHOR_HINT.format(
+        f"{_KS_AUTHOR_DB}/index/features.cytoband.hierarchy.txt"
     ),
 }
 
@@ -274,8 +290,10 @@ if KARYOSCOPE_DB_STATE == "build":
         """
         Download one source file for the database build into
         local_ref/karyoscope/sources. Local rule (runs where Snakemake runs);
-        without internet it stops with instructions for a manual download.
-        A file that is already there is not downloaded again.
+        without internet it stops with instructions for a manual download,
+        for a file that cannot be downloaded (the authors' cytoband files) with
+        instructions where to get it. A file that is already there is not
+        downloaded again.
         """
         output:
             source = KARYOSCOPE_SOURCES_DIR.joinpath("{source}")
@@ -286,17 +304,18 @@ if KARYOSCOPE_DB_STATE == "build":
         params:
             script = get_script("karyoscope_fetch_source.sh", extension="sh"),
             url = lambda wildcards: KARYOSCOPE_SOURCES[wildcards.source][0],
-            sha256 = lambda wildcards: KARYOSCOPE_SOURCES[wildcards.source][1]
+            sha256 = lambda wildcards: KARYOSCOPE_SOURCES[wildcards.source][1],
+            hint = lambda wildcards: KARYOSCOPE_SOURCE_HINTS.get(wildcards.source, "")
         shell:
             "bash {params.script} '{output.source}' '{params.url}' '{params.sha256}'"
-                " 2>&1 | tee {log}"
+                " '{params.hint}' 2>&1 | tee {log}"
 
 
     rule build_karyoscope_database:
         """
         Build and register the workflow's KaryoScope database (chromosome,
-        region, gene, cytoband with arm level, fixed-size bins) from the
-        T2T-CHM13v2.0 sources. Memory-hungry (~80 GB peak at k=31).
+        region, gene, the KaryoScope authors' cytoband set, fixed-size bins)
+        from the T2T-CHM13v2.0 sources. Memory-hungry (~80 GB peak at k=31).
         """
         input:
             sources = expand(KARYOSCOPE_SOURCES_DIR.joinpath("{source}"), source=KARYOSCOPE_SOURCES)

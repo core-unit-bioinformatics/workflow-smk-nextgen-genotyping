@@ -2,15 +2,20 @@
 """Prepare the custom feature sets of the workflow's KaryoScope database.
 
 Subcommands:
-  arms  insert an arm level (1p, 1q, ...) into the hierarchy and colours files
-        that 'karyoscope prep-bed cytoband' wrote (band -> band group -> arm ->
-        chromosome), so k-mers shared within one arm resolve to that arm
-  bins  write a feature-set BED of fixed-size bins (labels chr1_0_1000000, ...)
-        plus its hierarchy (bin -> chromosome -> categorized) from a .fai
+  cytoband  write the cytoband feature-set BED and hierarchy from the band
+            definition of the KaryoScope authors (unpublished, shared on
+            request): chm13v2.0_cytoband_categories.tsv (coordinates of every
+            band and band group) and their cytoband hierarchy (band -> band
+            group -> chromosome -> categorized). Only the leaves of the
+            hierarchy go into the BED; band groups and chromosomes are inner
+            nodes that k-mers shared between bands resolve to.
+  bins      write a feature-set BED of fixed-size bins (labels chr1_0_1000000, ...)
+            plus its hierarchy (bin -> chromosome -> categorized) from a .fai
 """
 
 import argparse
 import csv
+import logging
 import pathlib
 import re
 
@@ -18,6 +23,9 @@ ROOT = "categorized"
 # a cytoband label below chromosome level: 1p36.33, 1p36, 1q12, Xq28, ...
 BAND_RE = re.compile(r"^(\d+|X|Y)([pq])[\d.]+$")
 DEFAULT_PRIMARY = r"^chr(\d+|X|Y)$"
+CATEGORY_COLUMNS = ("chrom", "start", "end", "band", "level")
+
+LOG = logging.getLogger("feature_beds")
 
 
 def parse_args():
@@ -25,9 +33,22 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    arms = sub.add_parser("arms", help="add arm nodes to a cytoband hierarchy")
-    arms.add_argument("--hierarchy", required=True, type=pathlib.Path)
-    arms.add_argument("--colors", type=pathlib.Path, help="colours file to extend")
+    cyto = sub.add_parser("cytoband", help="cytoband BED from the authors' band table")
+    cyto.add_argument(
+        "--categories",
+        required=True,
+        type=pathlib.Path,
+        help="chm13v2.0_cytoband_categories.tsv of the KaryoScope authors",
+    )
+    cyto.add_argument(
+        "--hierarchy-in",
+        required=True,
+        type=pathlib.Path,
+        help="their cytoband hierarchy (child<TAB>parent)",
+    )
+    cyto.add_argument("--lengths", required=True, type=pathlib.Path, help=".fai")
+    cyto.add_argument("--output", required=True, type=pathlib.Path, help="BED")
+    cyto.add_argument("--hierarchy", required=True, type=pathlib.Path)
 
     bins = sub.add_parser("bins", help="fixed-size bins as a feature set")
     bins.add_argument("--fai", required=True, type=pathlib.Path)
@@ -59,52 +80,109 @@ def write_edges(path, edges):
             handle.write(f"{child}\t{parent}\n")
 
 
-def add_arms(args):
-    """Re-parent every band or band group from its chromosome to its arm."""
-    edges = read_edges(args.hierarchy)
-    nodes = {child for child, _parent in edges}
-    arm_nodes = {}
-    new_edges = []
+def read_lengths(path):
+    """Return {sequence: length} from a .fai."""
+    with open(path, encoding="utf-8") as handle:
+        return {
+            fields[0]: int(fields[1])
+            for fields in (line.split("\t") for line in handle)
+        }
+
+
+def check_tree(edges):
+    """Raise unless every node has one parent and reaches the root without a cycle."""
+    parent_of = {}
     for child, parent in edges:
-        match = BAND_RE.match(child)
-        if match and parent == match.group(1):
-            arm = f"{match.group(1)}{match.group(2)}"
-            if arm in nodes:
-                raise ValueError(f"arm node {arm!r} already exists in {args.hierarchy}")
-            if arm not in arm_nodes:
-                arm_nodes[arm] = parent
-                new_edges.append((arm, parent))
-            new_edges.append((child, arm))
-        else:
-            new_edges.append((child, parent))
-    if not arm_nodes:
-        raise ValueError(f"no band -> chromosome edges found in {args.hierarchy}")
-    write_edges(args.hierarchy, new_edges)
-    print(f"[feature_beds] added {len(arm_nodes)} arm nodes to {args.hierarchy}")
-
-    if args.colors:
-        add_arm_colors(args.colors, arm_nodes)
+        if child in parent_of and parent_of[child] != parent:
+            raise ValueError(
+                f"{child!r} has two parents: {parent_of[child]!r}, {parent!r}"
+            )
+        parent_of[child] = parent
+    for node in parent_of:
+        seen = {node}
+        current = node
+        while current != ROOT:
+            current = parent_of.get(current)
+            if current is None:
+                raise ValueError(f"{node!r} does not reach {ROOT!r}")
+            if current in seen:
+                raise ValueError(f"cycle in the hierarchy at {node!r}")
+            seen.add(current)
 
 
-def add_arm_colors(path, arm_nodes):
-    """Give each new arm node the colour row of its chromosome node."""
+def read_leaf_bands(path, parents, nodes):
+    """Return [(chrom, start, end, band)] of the bands that are leaves of the hierarchy."""  # noqa: E501
+    leaves = []
     with open(path, encoding="utf-8", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t")
-        header = next(reader)
-        rows = list(reader)
-    by_feature = {row[1]: row for row in rows}
-    for arm, chrom in arm_nodes.items():
-        if arm in by_feature:
-            continue
-        template = by_feature.get(chrom) or by_feature.get(ROOT)
-        if template is None:
-            raise ValueError(f"no colour row for {chrom!r} or {ROOT!r} in {path}")
-        rows.append([template[0], arm, *template[2:]])
-    with open(path, "w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(header)
-        writer.writerows(rows)
-    print(f"[feature_beds] added colours for the arm nodes to {path}")
+        reader = csv.DictReader(handle, delimiter="\t")
+        missing = [c for c in CATEGORY_COLUMNS if c not in (reader.fieldnames or [])]
+        if missing:
+            raise ValueError(f"{path}: missing column(s) {missing}")
+        for row in reader:
+            band = row["band"]
+            if band not in nodes:
+                raise ValueError(f"{path}: band {band!r} is not in the hierarchy")
+            if band in parents:
+                continue
+            if row["level"] != "fine":
+                LOG.warning("leaf band %s has level %r, not 'fine'", band, row["level"])
+            leaves.append((row["chrom"], int(row["start"]), int(row["end"]), band))
+    return leaves
+
+
+def check_leaf_bands(leaves, lengths):
+    """Raise on bands off their chromosome or overlapping; warn about uncovered bp."""
+    by_chrom = {}
+    for chrom, start, end, band in leaves:
+        match = BAND_RE.match(band)
+        if not match or f"chr{match.group(1)}" != chrom:
+            raise ValueError(f"band {band!r} is placed on {chrom}")
+        if chrom not in lengths:
+            raise ValueError(f"band {band!r}: {chrom} is not in the genome")
+        if not 0 <= start < end <= lengths[chrom]:
+            raise ValueError(f"band {band!r}: {start}-{end} is outside {chrom}")
+        by_chrom.setdefault(chrom, []).append((start, end, band))
+    for chrom, bands in by_chrom.items():
+        bands.sort()
+        covered = 0
+        previous_end, previous_band = 0, None
+        for start, end, band in bands:
+            if start < previous_end:
+                raise ValueError(f"bands {previous_band!r} and {band!r} overlap")
+            covered += end - start
+            previous_end, previous_band = end, band
+        uncovered = lengths[chrom] - covered
+        if uncovered:
+            LOG.warning("%s: %d bp not covered by any band", chrom, uncovered)
+
+
+def make_cytoband(args):
+    """Write the cytoband BED (leaf bands) and hierarchy from the authors' files."""
+    edges = read_edges(args.hierarchy_in)
+    check_tree(edges)
+    parents = {parent for _child, parent in edges}
+    nodes = {child for child, _parent in edges} | parents
+    leaves = read_leaf_bands(args.categories, parents, nodes)
+    if not leaves:
+        raise ValueError(f"no leaf bands in {args.categories}")
+    lengths = read_lengths(args.lengths)
+    check_leaf_bands(leaves, lengths)
+
+    in_bed = {band for *_coords, band in leaves}
+    unplaced = sorted(n for n in nodes - parents - in_bed)
+    if unplaced:
+        LOG.warning("leaf node(s) without coordinates: %s", ", ".join(unplaced))
+
+    order = {chrom: rank for rank, chrom in enumerate(lengths)}
+    leaves.sort(key=lambda leaf: (order[leaf[0]], leaf[1]))
+    with open(args.output, "w", encoding="utf-8") as bed:
+        for chrom, start, end, band in leaves:
+            bed.write(f"{chrom}\t{start}\t{end}\t{band}\n")
+    write_edges(args.hierarchy, edges)
+    LOG.info(
+        "wrote %d bands to %s, %d hierarchy edges to %s",
+        len(leaves), args.output, len(edges), args.hierarchy,
+    )  # fmt: skip
 
 
 def make_bins(args):
@@ -131,14 +209,17 @@ def make_bins(args):
     if not n_bins:
         raise ValueError(f"no sequence in {args.fai} matches {args.primary_pattern!r}")
     write_edges(args.hierarchy, edges)
-    print(f"[feature_beds] wrote {n_bins} bins of {args.bin_size} bp to {args.output}")
+    LOG.info("wrote %d bins of %d bp to %s", n_bins, args.bin_size, args.output)
 
 
 def main():
     """Dispatch to the chosen subcommand."""
+    logging.basicConfig(
+        level=logging.INFO, format="[feature_beds] %(levelname)s: %(message)s"
+    )
     args = parse_args()
-    if args.command == "arms":
-        add_arms(args)
+    if args.command == "cytoband":
+        make_cytoband(args)
     else:
         make_bins(args)
 

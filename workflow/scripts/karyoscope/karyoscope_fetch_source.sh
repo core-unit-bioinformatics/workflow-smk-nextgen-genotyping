@@ -2,18 +2,36 @@
 # Download one source file for building the workflow's KaryoScope database.
 # Runs on the node Snakemake is started from (local rule, no container).
 #
-# Usage: karyoscope_fetch_source.sh TARGET URL SHA256
+# Usage: karyoscope_fetch_source.sh TARGET URL SHA256 [HINT]
 #   SHA256 may be empty (no check). On failure, prints how to download the
 #   file elsewhere and where to put it, then exits 1.
+#   URL empty: the file is not downloadable (e.g. shared privately); prints
+#   HINT (where to get it) and the target path, then exits 1.
 set -euo pipefail
 
 target=$1
 url=$2
 sha256=$3
+hint=${4:-}
 
 mkdir -p "$(dirname "${target}")"
 target_abs="$(cd "$(dirname "${target}")" && pwd)/$(basename "${target}")"
 part="${target_abs}.part"
+
+if [[ -z "${url}" ]]; then
+    cat >&2 <<EOF
+
+[karyoscope_sources] ERROR: $(basename "${target}") is missing and cannot be downloaded.
+
+${hint:-This file has to be provided by hand.}
+
+Copy it to
+    ${target_abs}
+and start the workflow again. See docs/karyoscope/README.md, "Database".
+
+EOF
+    exit 1
+fi
 
 echo "[karyoscope_sources] downloading $(basename "${target}")"
 if ! curl -fL --retry 2 --connect-timeout 30 -o "${part}" "${url}"; then

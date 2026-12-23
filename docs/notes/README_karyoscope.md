@@ -9,7 +9,7 @@ sex call. `karyoscope karyotype` only accepts assemblies, not reads, and isn't p
 module.
 
 Pinned versions: KaryoScope **2.3.0** (`928be8e`), HKS backend **0.4.0** (`04bbc52`).
-The database (`HKS_CHM13v2_karyo`) is built by the workflow itself, see [Database](#database).
+The database (`HKS_CHM13v2_karyo_v2`) is built by the workflow itself, see [Database](#database).
 
 ## Files
 
@@ -21,9 +21,9 @@ The database (`HKS_CHM13v2_karyo`) is built by the workflow itself, see [Databas
 | `karyoscope_db.sh` | `workflow/scripts/karyoscope/` (register a database that is present) |
 | `karyoscope_fetch_source.sh` | `workflow/scripts/karyoscope/` (download one build source) |
 | `karyoscope_build_db.sh` | `workflow/scripts/karyoscope/` (build the database) |
-| `karyoscope_feature_beds.py` | `workflow/scripts/karyoscope/` (arm level for the cytobands, bins) |
+| `karyoscope_feature_beds.py` | `workflow/scripts/karyoscope/` (cytoband BED from the authors' band table, bins) |
 | `karyoscope_simulate_reads.py` | `workflow/scripts/karyoscope/` (reference genome → error-free reads) |
-| `reference_values.HKS_CHM13v2_karyo.tsv` | `workflow/resources/karyoscope/` (created by the workflow on the first run, then committed; see [Reference values](#reference-values)) |
+| `reference_values.HKS_CHM13v2_karyo_v2.tsv` | `workflow/resources/karyoscope/` (created by the workflow on the first run, then committed; see [Reference values](#reference-values)) |
 | `README.md` | `docs/karyoscope/README.md` (this file) |
 
 KaryoScope is wired in through `15-init/05_tools.smk` (`RUN_KARYOSCOPE`), `00_modules.smk`
@@ -55,7 +55,7 @@ cohort:
 |---|---|---|
 | `chromosome` | yes | `chr1` … `chrY`; group labels (`acrocentric`, `autosome`, `sex`, …) for k-mers shared between chromosomes |
 | `gene` | yes | `exon`, `intron`, `intergenic` |
-| `cytoband` | yes | bands (`5q31.2`), band groups (`5q31`), arms (`5q`), chromosomes (`5`) |
+| `cytoband` | yes | bands (`5q31.2`), band groups (`5q31`), chromosomes (`5`); band definition of the KaryoScope authors |
 | `bins_1mb` | yes | fixed 1 Mb bins, `chr5_131000000_132000000` |
 | `region` | no | `p_arm`, `q_arm`, centromeric satellites (`hor`, `hsat2`, `hsat3`, `bsat`, `rDNA`, …) |
 
@@ -63,9 +63,10 @@ Every set can also give `novel` (k-mer not in CHM13: errors, private variants,
 contamination) and `none` (chrM).
 
 Labels are hierarchical. A k-mer that occurs in only one band gets that band. One shared
-between bands of the same arm gets the band group or the arm, between arms the chromosome,
-between chromosomes `categorized`. The `chromosome` hierarchy groups chromosomes by
-centromere position (metacentric, submetacentric, acrocentric, sex).
+between bands of the same band group gets the band group, between band groups (also on the
+same arm) the chromosome, between chromosomes `categorized`. The cytoband hierarchy has no
+arm level (it follows the KaryoScope authors' feature set). The `chromosome` hierarchy groups
+chromosomes by centromere position (metacentric, submetacentric, acrocentric, sex).
 
 **Choosing feature sets:** the defaults are `karyoscope.default_features` in the parameter
 file (built-in: `chromosome,gene,cytoband,bins_1mb`). `karyo-features` adds more, in the
@@ -158,8 +159,9 @@ females or males), it falls back to rough built-in values for chrX and chrY; the
 the reference samples into females and males when reference values are derived.
 
 **`SAMPLES.arm_dosage.tsv`**: one `<arm>_copies` column per arm (`1p_copies` …
-`Yq_copies`), `flags` (e.g. `5q:1.02;17p:1.24`). An arm's value sums its bands, band groups
-and the arm label itself. The short arms of the acrocentric chromosomes (13p, 14p, 15p, 21p,
+`Yq_copies`), `flags` (e.g. `5q:1.02;17p:1.24`). An arm's value sums its bands and band groups;
+k-mers that could only be placed to the chromosome count for no arm (the same in samples and
+reference, so the copies stay comparable). The short arms of the acrocentric chromosomes (13p, 14p, 15p, 21p,
 22p) are mostly rDNA and satellites, which vary a lot between people anyway.
 
 **`SAMPLES.cytoband_dosage.tsv`**: `sample`, `chrom`, `arm`, `band`, `copies`, `flag`. Rows with a band-group label (`5q31`) hold k-mers that could only be placed to that
@@ -217,28 +219,36 @@ for that.
 
 ## Database
 
-The workflow uses its own database, `HKS_CHM13v2_karyo` (`karyoscope.database`), with the
+The workflow uses its own database, `HKS_CHM13v2_karyo_v2` (`karyoscope.database`), with the
 feature sets `chromosome`, `region`, `gene` (all three following KaryoScope's CHM13 recipe),
-`cytoband` (T2T-CHM13 cytobands, with an added arm level) and `bins_1mb`. The official
-`HKS_human_CHM13_v2` lacks `cytoband` and bins, and its `repeat`, `acrocentric` and
-`subtelomeric` sets are not part of this one.
+`cytoband` and `bins_1mb`. The official `HKS_human_CHM13_v2` lacks `cytoband` and bins, and
+its `repeat`, `acrocentric` and `subtelomeric` sets are not part of this one.
+
+`cytoband` uses the band definition of the KaryoScope authors (`HKS_human_CHM13_cytoband`,
+not public yet, shared on request; **do not redistribute it and keep its files out of the
+repo**): band coordinates on CHM13 with a category (subtelomeric, interstitial,
+pericentromeric, centromeric, acrocentric) and the hierarchy band → band group →
+chromosome. The workflow rebuilds this set from their two text files, in the same database
+as the other sets, so one annotate pass gives all of them. (The previous
+`HKS_CHM13v2_karyo` used the public T2T cytobands with an added arm level.)
 
 At startup, the workflow checks `local_ref/karyoscope/`:
 
 1. database registered in `installed.json` → use it
-2. folder `HKS_CHM13v2_karyo/` or tarball `HKS_CHM13v2_karyo.tar.gz` present →
+2. folder `<database>/` or tarball `<database>.tar.gz` present →
    `prepare_karyoscope_database` registers it (checks `database_sha256` if set)
 3. nothing present → build it:
    - `fetch_karyoscope_source` downloads each missing source file into
      `local_ref/karyoscope/sources/`. Without internet it stops and prints the `curl` command
-     and the target path. Files that are already there are used as they are.
+     and the target path; for the two cytoband files (not downloadable) it says where they
+     come from. Files that are already there are used as they are.
    - `build_karyoscope_database` (cluster job in the container) builds and registers it.
 
 In every case it then checks that the database has all selected feature sets.
 
 ### Building on a server without internet
 
-**1. On a machine with internet**, download the four source files (~1 GB in total):
+**1. On a machine with internet**, download the three public source files (~1 GB in total):
 
 ```bash
 mkdir karyoscope_sources && cd karyoscope_sources
@@ -248,14 +258,11 @@ curl -L -o chm13v2.0.cenSatv2.1.bed \
   https://raw.githubusercontent.com/hloucks/CenSatData/refs/heads/main/CHM13/chm13v2.0.cenSatv2.1.bed
 curl -L -o CHM13.gtf.gz \
   https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/009/914/755/GCF_009914755.1_T2T-CHM13v2.0/GCF_009914755.1_T2T-CHM13v2.0_genomic.gtf.gz
-curl -L -o chm13v2.0_cytobands_allchrs.bed \
-  https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/annotation/chm13v2.0_cytobands_allchrs.bed
 
 sha256sum -c - <<'EOF'
 c6f35d83e4b28f33807c2f65df76b78444f246aa9fb82a3c262bde35e6a6a78c  chm13v2.0.cenSatv2.1.bed
 a72e1bc4a219b35cdde0f56c3a1333c4137e72e751390dfe30e2046ef115863e  CHM13.gtf.gz
 EOF
-head -3 chm13v2.0_cytobands_allchrs.bed    # chr1  0  ...  p36.33  gneg
 ```
 
 The FASTA's sequence content is checked during the build. The file names must stay exactly
@@ -267,8 +274,19 @@ as above.
 rsync -P karyoscope_sources/* <server>:<wd>/local_ref/karyoscope/sources/
 ```
 
-**3. Start the workflow as usual.** The dry run should list `fetch_karyoscope_source` ×4
-(they only see that the files are there) and `build_karyoscope_database` ×1. To build only
+**3. Add the two cytoband files of the KaryoScope authors.** Unpack their
+`HKS_human_CHM13_cytoband.tar.gz` anywhere outside the repo (check it first with their
+`.sha256` file), then:
+
+```bash
+db=/path/to/unpacked/HKS_human_CHM13_cytoband
+src=<wd>/local_ref/karyoscope/sources
+cp "$db/chm13v2.0_cytoband_categories.tsv" "$src/"
+cp "$db/index/features.cytoband.hierarchy.txt" "$src/chm13v2.0_cytoband.hierarchy.txt"
+```
+
+**4. Start the workflow as usual.** The dry run should list `build_karyoscope_database` ×1
+and no `fetch_karyoscope_source` (all sources are there). To build only
 the database:
 
 ```bash
@@ -281,13 +299,15 @@ other resources. KaryoScope measured ~20 min and ~80 GB peak for a comparable CH
 On a machine with little RAM, `karyoscope_build_db.sh` takes an optional last argument, a
 scratch directory for HKS's external-memory mode (~6× less memory, ~1.4× the time). Disk:
 ~60 GB free in `local_ref/karyoscope/` during the build, ~25 GB afterwards. The build log is
-`log/40-karyotyping/10_karyoscope/ks_db/HKS_CHM13v2_karyo.build.log`; the small build inputs
-(spec, hierarchies) stay in `local_ref/karyoscope/HKS_CHM13v2_karyo/build_inputs/`.
+`log/40-karyotyping/10_karyoscope/ks_db/<database>.build.log`; the small build inputs
+(spec, hierarchies) stay in `local_ref/karyoscope/<database>/build_inputs/`.
 
-On a server with internet, step 3 alone is enough: the sources are downloaded automatically.
+On a server with internet, steps 3 and 4 are enough: the public sources are downloaded
+automatically.
 
-The old `HKS_human_CHM13_v2` can stay in `local_ref/karyoscope/` (it's simply not used) or be
-deleted, together with its entry in `installed.json`. To use it anyway, set
+Older databases (`HKS_CHM13v2_karyo`, `HKS_human_CHM13_v2`) can stay in
+`local_ref/karyoscope/` (they're simply not used) or be deleted, together with their entry in
+`installed.json`. To use it anyway, set
 `database: HKS_human_CHM13_v2` and `default_features: "chromosome,gene"` (arm, band and bin
 tables are then skipped).
 
@@ -319,7 +339,7 @@ karyoscope:
   # local .sif, or a registry URI Snakemake pulls itself (oras://..., server with internet)
   container: /path/to/containers/karyoscope_2.3.0.sif
   # database id in local_ref/karyoscope/; built by the workflow if not present
-  database: HKS_CHM13v2_karyo
+  database: HKS_CHM13v2_karyo_v2
   # optional: checked when a hand-copied tarball <database>.tar.gz is found
   database_sha256: ""
   # always-annotated feature sets; the summary needs chromosome (chromosome

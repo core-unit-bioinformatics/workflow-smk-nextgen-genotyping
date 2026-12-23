@@ -53,8 +53,11 @@ BOOTSTRAP_Y_PRESENT_PPM = 1000.0
 BOOTSTRAP_Y_ABSENT_PPM = 500.0
 ARMS = [f"{c.removeprefix('chr')}{arm}" for c in CHROMOSOMES for arm in "pq"]
 
-# cytoband labels: chromosome node "1", arm node "1p", band group "1p36",
-# band "1p36.33" (chromosome without the "chr" prefix)
+# cytoband labels: chromosome node "1", band group "1p36", band "1p36.33"
+# (chromosome without the "chr" prefix; an arm node "1p" is matched too, but the
+# KaryoScope authors' hierarchy has none). An arm's bp are the sum of its band
+# and band-group labels; k-mers resolved only to the chromosome node count for
+# the chromosome's autosomal bp, but for no arm.
 CYTOBAND_RE = re.compile(r"^(\d+|X|Y)(?:([pq])([\d.]*))?$")
 # bin labels: chr1_0_1000000
 BIN_RE = re.compile(r"^(chr(?:\d+|X|Y))_(\d+)_(\d+)$")
