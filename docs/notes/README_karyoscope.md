@@ -99,6 +99,7 @@ All in `results/karyotyping/karyoscope/`:
 | `SAMPLES.cytoband_dosage.tsv` | long format, per sample and band: copies, flag |
 | `SAMPLES.bins_1mb_dosage.tsv` | long format, per sample and bin: start, end, copies, flag |
 | `SAMPLES.reference_values.tsv` | the expected values used as baseline in this run (see [Reference values](#reference-values)) |
+| `SAMPLES.label_resolution.tsv` | per sample and feature set: share of annotated bp per hierarchy level (QC, see below) |
 | `SAMPLES.<set>.composition.tsv` | per feature set (not cytoband/bins): sample × label, fraction of annotated bp |
 
 Per sample: `<proc>/40-karyotyping/10_karyoscope/ks_sum/<sample>.composition.tsv` (long
@@ -168,6 +169,22 @@ reference, so the copies stay comparable). The short arms of the acrocentric chr
 group.
 
 **`SAMPLES.bins_1mb_dosage.tsv`**: `sample`, `chrom`, `start`, `end`, `copies`, `flag`. The last bin of each chromosome is shorter.
+
+**`SAMPLES.label_resolution.tsv`**: one row per sample; per feature set `<set>_total_bp` and
+the share of annotated bp at each level of the database hierarchy:
+
+| Column | Meaning (cytoband / bins_1mb / chromosome) |
+|---|---|
+| `<set>_most_specific` | a leaf: single band / single bin / single chromosome |
+| `<set>_intermediate` | between leaf and top: band group / – / centromere type (metacentric, …) |
+| `<set>_top` | directly below the root: chromosome node / chromosome node / autosome, sex |
+| `<set>_categorized` | the root: k-mers shared between chromosomes (satellites, segmental duplications, acrocentric short arms) |
+| `<set>_novel` | not in CHM13: sequencing errors, private variants, contamination |
+| `<set>_other` | chrM (`none`) and labels missing from the hierarchy |
+
+The levels come from the database's `hierarchy.tsv`. Shares are of annotated (smoothed) k-mer
+bp, not of reads. Samples with a high `novel` or `categorized` share, or a low
+`most_specific` share compared with the rest of the cohort, deserve a closer look.
 
 Arm, band and bin tables answer different questions: the arm table gives the overview, the
 band table names the affected region in cytogenetic terms (e.g. 5q31–q33), the bin table
@@ -369,6 +386,12 @@ the full data, so it runs in its own working directory with its own sample sheet
 `--config tools=karyoscope`. File names must end in `.fq.gz`/`.fastq.gz`: KaryoScope decides
 by the extension whether an input is reads, and treats anything else as an assembly (all
 read names in memory, which runs out of memory on WGS).
+
+KaryoScope names its outputs after each input's file name. If a sample has several FASTQs
+with the same name (e.g. a top-up run in another folder), the workflow links them under
+unique names (`in1_…`, `in2_…`) in `proc/40-karyotyping/10_karyoscope/ks_inputs/<sample>/`
+and annotates the links; the same path listed twice is annotated once. Both are reported as
+warnings at startup. Other samples get their sample-sheet paths unchanged.
 
 The container sees the working directory automatically. Everything else (FASTQs, and the
 repo with the scripts when Snakemake runs with `-d`) needs a bind path on the command line.

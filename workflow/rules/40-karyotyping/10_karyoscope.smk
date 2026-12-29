@@ -1,4 +1,5 @@
 import json
+import os
 import pathlib
 import re
 
@@ -245,7 +246,8 @@ KARYOSCOPE_REFERENCE_SETS = [
 
 # cohort tables the summary writes for these feature sets
 KARYOSCOPE_COHORT_TABLES = [
-    KARYOSCOPE_RESULTS_DIR.joinpath("SAMPLES.reference_values.tsv")
+    KARYOSCOPE_RESULTS_DIR.joinpath("SAMPLES.reference_values.tsv"),
+    KARYOSCOPE_RESULTS_DIR.joinpath("SAMPLES.label_resolution.tsv"),
 ] + [
     KARYOSCOPE_RESULTS_DIR.joinpath(f"SAMPLES.{fs}.composition.tsv")
     for fs in KARYOSCOPE_FEATURE_SETS
@@ -272,6 +274,47 @@ if not SAMPLES_KARYOSCOPE:
     err_msg = "Error: no samples are compatible with KaryoScope annotation (need FASTQ input)."
     logerr(err_msg)
     raise ValueError(err_msg)
+
+
+# 'karyoscope annotate' names its outputs after each input's file name: inputs
+# with the same name (the same FASTQ listed twice, or e.g. two sequencing runs
+# with equally named files in different folders) would write the same files and
+# break each other's annotation
+KARYOSCOPE_INPUT_LINKS_DIR = DIR_PROC.joinpath("40-karyotyping", "10_karyoscope", "ks_inputs")
+
+
+def karyoscope_annotate_inputs(sample):
+    """
+    Return the FASTQs to annotate for a sample: each file once, and files that
+    share a name linked under unique names (in<N>_<name>). Samples without such
+    files get their sample-sheet entries unchanged.
+    """
+    entries = [str(f) for f in SAMPLE_INPUT_FILES[sample]]
+    unique = {}
+    for entry in entries:
+        unique.setdefault(pathlib.Path(entry).absolute(), entry)
+    if len(unique) < len(entries):
+        logout(
+            f"WARNING: KaryoScope {sample}: the sample sheet lists the same FASTQ "
+            "more than once; each file is annotated once"
+        )
+    names = [path.name for path in unique]
+    if len(set(names)) == len(names):
+        return list(unique.values())
+    link_dir = KARYOSCOPE_INPUT_LINKS_DIR.joinpath(sample)
+    link_dir.mkdir(parents=True, exist_ok=True)
+    links = []
+    for number, path in enumerate(unique, start=1):
+        link = link_dir.joinpath(f"in{number}_{path.name}")
+        if not (link.is_symlink() and os.readlink(link) == str(path)):
+            link.unlink(missing_ok=True)
+            link.symlink_to(path)
+        links.append(str(link))
+    logout(
+        f"WARNING: KaryoScope {sample}: FASTQs with the same file name in different "
+        f"folders; annotated via unique links in {link_dir}"
+    )
+    return links
 
 
 def karyoscope_maybe_temp(path):
@@ -520,7 +563,9 @@ rule run_karyoscope_annotate:
         mem_mb=lambda wildcards, attempt: (24 * 1024) * attempt,
         time_hrs=lambda wildcards, attempt: 24 * attempt
     params:
-        inputs = lambda wildcards, input: " ".join(f"-i {f}" for f in input.reads),
+        inputs = lambda wildcards: " ".join(
+            f"-i {f}" for f in karyoscope_annotate_inputs(wildcards.sample)
+        ),
         feature_sets = " ".join(f"--feature-set {fs}" for fs in KARYOSCOPE_FEATURE_SETS),
         db_root = KARYOSCOPE_DB_ROOT,
         db_id = KARYOSCOPE_DB_ID
@@ -568,7 +613,8 @@ rule merge_karyoscope_cohort:
     Merge the per-sample tables into the cohort tables: one composition table
     per feature set (not for cytoband/bins), chromosome dosage and sex call
     (needs 'chromosome'), arm and band dosage (needs 'cytoband'), bin dosage
-    (needs a 'bins_*' set). Copies are relative to the expected share of a
+    (needs a 'bins_*' set), label resolution (share of annotated bp per
+    hierarchy level, per sample and set). Copies are relative to the expected share of a
     normal genome: from karyoscope.reference_samples of this run if set, else
     from the reference values file, else the median of all samples.
     """
@@ -590,6 +636,8 @@ rule merge_karyoscope_cohort:
         outdir = KARYOSCOPE_RESULTS_DIR,
         feature_sets = ",".join(KARYOSCOPE_FEATURE_SETS),
         database = KARYOSCOPE_DB_ID,
+        # hierarchy levels of the labels, for SAMPLES.label_resolution.tsv
+        hierarchy = KARYOSCOPE_DB_ROOT.joinpath(KARYOSCOPE_DB_ID, "hierarchy.tsv"),
         reference_values = lambda wildcards, input: (
             f"--reference-values {input.reference_values}" if input.reference_values else ""
         ),
@@ -598,7 +646,8 @@ rule merge_karyoscope_cohort:
     shell:
         "python3 {params.script} cohort --inputs {input.tables}"
             " --feature-sets {params.feature_sets} --outdir {params.outdir}"
-            " --database {params.database} {params.reference_values}"
+            " --database {params.database} --hierarchy {params.hierarchy}"
+            " {params.reference_values}"
             " --reference-samples '{params.reference_samples}'"
             " --max-deviation {params.max_deviation} &> {log}"
 

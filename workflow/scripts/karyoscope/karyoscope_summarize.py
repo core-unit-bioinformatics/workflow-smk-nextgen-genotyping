@@ -10,6 +10,8 @@ Subcommands:
             SAMPLES.arm_dosage.tsv          needs 'cytoband': copies per arm
             SAMPLES.cytoband_dosage.tsv     needs 'cytoband': copies per band
             SAMPLES.<bins>_dosage.tsv       needs a 'bins_*' set: copies per bin
+            SAMPLES.label_resolution.tsv    per sample and set: share of annotated
+                                            bp per hierarchy level (QC)
           Tables whose feature set was not annotated are skipped with a warning.
 
 Copies = expected copies x (sample share / expected share), where a share is the
@@ -74,6 +76,14 @@ LABEL_ORDER = {
 }  # fmt: skip
 TAIL_LABELS = ["none", NOVEL]
 
+# Label resolution: hierarchy levels a label can belong to (database hierarchy:
+# leaf = most specific label of its set; "top" = directly below the root
+# "categorized", e.g. the chromosome node of cytoband/bins or autosome/sex of the
+# chromosome set; "intermediate" = in between, e.g. a band group). "other": chrM
+# ("none") and labels missing from the hierarchy.
+ROOT = "categorized"
+RESOLUTION_LEVELS = ["most_specific", "intermediate", "top", ROOT, NOVEL, "other"]
+
 
 def parse_args():
     """Parse the command line."""
@@ -97,6 +107,12 @@ def parse_args():
         "--reference-values",
         type=pathlib.Path,
         help="reference values file (SAMPLES.reference_values.tsv of a reference run)",
+    )
+    coh.add_argument(
+        "--hierarchy",
+        type=pathlib.Path,
+        help="the database's hierarchy.tsv (feature_set, child, parent), for the "
+        "label resolution table",
     )
     coh.add_argument(
         "--reference-samples",
@@ -619,6 +635,63 @@ def write_composition(data, feature_set, path):
     write_tsv(path, ["sample", "total_bp", *labels], rows)
 
 
+# label resolution
+
+
+def read_hierarchy(path):
+    """Return {feature_set: {child: parent}} from a database hierarchy.tsv."""
+    hierarchy = {}
+    if path is None or not path.is_file():
+        warn(
+            f"no database hierarchy ({path}): label resolution only tells "
+            "categorized / novel / other apart"
+        )
+        return hierarchy
+    with open(path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            hierarchy.setdefault(row["feature_set"], {})[row["child"]] = row["parent"]
+    return hierarchy
+
+
+def resolution_level(label, parent_of, parents):
+    """Return the hierarchy level of a label (one of RESOLUTION_LEVELS)."""
+    if label in (ROOT, NOVEL):
+        return label
+    if label not in parent_of:
+        return "other"
+    if label not in parents:
+        return "most_specific"
+    if parent_of[label] == ROOT:
+        return "top"
+    return "intermediate"
+
+
+def write_label_resolution(data, feature_sets, hierarchy, path):
+    """Write per sample and feature set the share of annotated bp per level."""
+    header = ["sample"]
+    for feature_set in feature_sets:
+        header += [f"{feature_set}_total_bp"]
+        header += [f"{feature_set}_{level}" for level in RESOLUTION_LEVELS]
+    rows = []
+    for sample in sorted(data):
+        row = [sample]
+        for feature_set in feature_sets:
+            parent_of = hierarchy.get(feature_set, {})
+            parents = set(parent_of.values())
+            counts = data[sample].get(feature_set, {})
+            total = sum(counts.values())
+            per_level = collections.Counter()
+            for label, bp in counts.items():
+                per_level[resolution_level(label, parent_of, parents)] += bp
+            row.append(total)
+            row += [
+                fmt(per_level[level] / total, 6) if total else "NA"
+                for level in RESOLUTION_LEVELS
+            ]
+        rows.append(row)
+    write_tsv(path, header, rows)
+
+
 # cohort
 
 
@@ -703,6 +776,10 @@ def summarize_cohort(args):
         write_bins_dosage(shares, expected, feature_set, args, out)
     if not bins_sets:
         warn("no 'bins_*' set annotated: skipping bin dosage")
+
+    hierarchy = read_hierarchy(args.hierarchy)
+    out = outdir.joinpath("SAMPLES.label_resolution.tsv")
+    write_label_resolution(data, feature_sets, hierarchy, out)
 
 
 def reference_from_genome(args):
