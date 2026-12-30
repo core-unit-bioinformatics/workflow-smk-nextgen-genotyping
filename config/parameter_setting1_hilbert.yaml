@@ -85,7 +85,7 @@ karyoscope:
   # bin size of the bins_<N>mb feature set (database build only)
   bin_size_mb: 1
   # keep the large per-read BEDs after summarizing (false = temp())
-  keep_read_annotations: true
+  keep_read_annotations: false
   # baseline for the copy numbers: normal samples of this run (e.g. matched
   # normals); also --config karyo-reference-samples=A,B. Empty: use the
   # reference values file below

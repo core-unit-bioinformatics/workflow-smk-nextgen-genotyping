@@ -110,6 +110,13 @@ raw BEDs are large (each feature set adds roughly one BED of the size of the `ch
 one). With `keep_read_annotations: false` they're `temp()` and get deleted once the sample is
 summarized.
 
+Disk use counts against the run's `max_temp_disk_mb` (`--config max_temp_disk_mb=...`, default
+700 GB). Each annotation job reserves twice its FASTQ size. Its summary job runs with priority
+over new annotations and keeps the same reservation until the temp annotations are deleted. So
+the cap limits annotations that are running plus those waiting to be summarized. For a large
+cohort at full depth, set the cap to the space you're willing to use, e.g. `7000000` for about
+40 jobs at once.
+
 Labels are sorted by hierarchy (`chromosome`: `categorized`, `autosome`, `metacentric`,
 `submetacentric`, `acrocentric`, `chr1` … `chr22`, `sex`, `chrX`, `chrY`; `gene`: `exon`,
 `intron`, `intergenic`) or genomically (bands from the p-arm telomere through the centromere

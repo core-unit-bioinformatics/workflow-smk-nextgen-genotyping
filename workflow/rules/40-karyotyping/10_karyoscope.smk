@@ -334,6 +334,26 @@ def karyoscope_maybe_temp(path):
     return path if KARYOSCOPE_KEEP_READ_ANNOTATIONS else temp(path)
 
 
+def karyoscope_annot_disk_mb(wildcards):
+    """Return the disk reserved for one sample's annotations: 2x its FASTQ size (MB)."""
+    paths = {
+        pathlib.Path(str(f)).absolute() for f in SAMPLE_INPUT_FILES[wildcards.sample]
+    }
+    size_mb = sum(path.stat().st_size for path in paths if path.exists()) / 1024**2
+    return max(int(2 * size_mb), 1000)
+
+
+def karyoscope_summary_disk_mb(wildcards):
+    """
+    Return the disk reserved by the summary job: while it runs, the temp
+    annotations still exist, so it keeps the annotation's reservation; with
+    kept annotations the reservation would not end anyway, so only 1 GB.
+    """
+    if KARYOSCOPE_KEEP_READ_ANNOTATIONS:
+        return 1000
+    return karyoscope_annot_disk_mb(wildcards)
+
+
 # database
 
 if KARYOSCOPE_DB_STATE == "build":
@@ -603,7 +623,9 @@ rule run_karyoscope_annotate:
     threads: CPU_MEDIUM
     resources:
         mem_mb=lambda wildcards, attempt: (24 * 1024) * attempt,
-        time_hrs=lambda wildcards, attempt: 24 * attempt
+        time_hrs=lambda wildcards, attempt: 24 * attempt,
+        # counts against the run's max_temp_disk_mb
+        disk_mb=karyoscope_annot_disk_mb
     params:
         inputs = lambda wildcards: " ".join(
             f"-i {f}" for f in karyoscope_annotate_inputs(wildcards.sample)
@@ -631,12 +653,16 @@ rule summarize_karyoscope_sample:
         DIR_LOG.joinpath("40-karyotyping", "10_karyoscope", "ks_sum", "{sample}.summarize.log")
     benchmark:
         DIR_RSRC.joinpath("40-karyotyping", "10_karyoscope", "ks_sum", "{sample}.summarize.rsrc")
+    # before any further annotation: frees the temp annotations as early as possible
+    priority: 10
     container:
         KARYOSCOPE_CONTAINER
     threads: CPU_LOW
     resources:
         mem_mb=lambda wildcards, attempt: 2048 * attempt,
-        time_hrs=lambda wildcards, attempt: 12 * attempt
+        time_hrs=lambda wildcards, attempt: 12 * attempt,
+        # takes over the annotation's reservation until the temp files are gone
+        disk_mb=karyoscope_summary_disk_mb
     params:
         script = get_script("karyoscope_summarize.py"),
         db_id = KARYOSCOPE_DB_ID,
