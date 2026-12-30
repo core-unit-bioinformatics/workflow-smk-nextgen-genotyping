@@ -28,6 +28,12 @@ KARYOSCOPE_REFERENCE_SAMPLES = karyoscope_list(
     config.get("karyo-reference-samples") or _KS_CONFIG.get("reference_samples")
 )
 KARYOSCOPE_MAX_DEVIATION = float(_KS_CONFIG.get("max_deviation", 0.2))
+# bins expected below this share (ppm of the autosomal bp) are too poor in unique
+# k-mers to count for chromosome and arm copies
+KARYOSCOPE_MIN_BIN_PPM = float(_KS_CONFIG.get("min_bin_ppm", 250))
+# a sample whose GC-corrected bins scatter more than this (median absolute
+# deviation from 2 copies) is flagged as noisy
+KARYOSCOPE_MAX_BIN_MAD = float(_KS_CONFIG.get("max_bin_mad", 0.06))
 
 KARYOSCOPE_DB_ROOT = DIR_LOCAL_REF.joinpath("karyoscope")
 KARYOSCOPE_SOURCES_DIR = KARYOSCOPE_DB_ROOT.joinpath("sources")
@@ -64,6 +70,12 @@ KARYOSCOPE_REFERENCE_VALUES = pathlib.Path(
 )
 KARYOSCOPE_REFERENCE_GENOME = KARYOSCOPE_SOURCES_DIR.joinpath("chm13v2.0.fa.gz")
 KARYOSCOPE_REFERENCE_PROC = DIR_PROC.joinpath("40-karyotyping", "10_karyoscope", "ks_ref")
+# per band and bin of the database: coordinates, arm, GC content, and whether it
+# is a variable region (centromeric/acrocentric-arm/gvar bands such as 9q12, Yq12)
+# left out of the copy-number totals; computed from the genome and the cytoband
+# categories, used for the per-sample GC correction
+KARYOSCOPE_CATEGORIES = KARYOSCOPE_SOURCES_DIR.joinpath("chm13v2.0_cytoband_categories.tsv")
+KARYOSCOPE_REGION_INFO = KARYOSCOPE_DB_ROOT.joinpath(f"{KARYOSCOPE_DB_ID}.region_info.tsv")
 
 # feature sets the summary needs for its dosage tables
 KARYOSCOPE_BINS_SET = f"bins_{KARYOSCOPE_BIN_SIZE_MB}mb"
@@ -534,6 +546,36 @@ if KARYOSCOPE_MAKE_REFERENCE:
                 " &> {log}"
 
 
+# GC content, arm and variable regions per band and bin (for the cohort step)
+
+rule karyoscope_region_info:
+    """
+    GC content, arm and exclusion (variable heterochromatin) of every band and
+    bin, from the reference genome and the authors' cytoband categories.
+    """
+    input:
+        genome = KARYOSCOPE_REFERENCE_GENOME,
+        categories = KARYOSCOPE_CATEGORIES
+    output:
+        region_info = KARYOSCOPE_REGION_INFO
+    log:
+        DIR_LOG.joinpath("40-karyotyping", "10_karyoscope", "ks_db", f"{KARYOSCOPE_DB_ID}.region_info.log")
+    container:
+        KARYOSCOPE_CONTAINER
+    threads: CPU_LOW
+    resources:
+        mem_mb=lambda wildcards, attempt: 4096 * attempt,
+        time_hrs=lambda wildcards, attempt: 2 * attempt
+    params:
+        script = get_script("karyoscope_feature_beds.py"),
+        bin_size_bp = KARYOSCOPE_BIN_SIZE_MB * 1000000,
+        bins_set = KARYOSCOPE_BINS_SET
+    shell:
+        "python3 {params.script} region-info --fasta {input.genome}"
+            " --categories {input.categories} --bin-size {params.bin_size_bp}"
+            " --bins-set {params.bins_set} --output {output.region_info} &> {log}"
+
+
 # per-sample annotation and summary
 
 rule run_karyoscope_annotate:
@@ -614,13 +656,16 @@ rule merge_karyoscope_cohort:
     per feature set (not for cytoband/bins), chromosome dosage and sex call
     (needs 'chromosome'), arm and band dosage (needs 'cytoband'), bin dosage
     (needs a 'bins_*' set), label resolution (share of annotated bp per
-    hierarchy level, per sample and set). Copies are relative to the expected share of a
+    hierarchy level, per sample and set). Copies are GC-corrected per sample;
+    chromosome and arm copies are medians of their bins without the variable
+    regions; samples with scattered bins get qc=noisy. Copies are relative to the expected share of a
     normal genome: from karyoscope.reference_samples of this run if set, else
     from the reference values file, else the median of all samples.
     """
     input:
         tables = expand(rules.summarize_karyoscope_sample.output.table, sample=SAMPLES_KARYOSCOPE),
-        reference_values = KARYOSCOPE_REFERENCE_VALUES_INPUT
+        reference_values = KARYOSCOPE_REFERENCE_VALUES_INPUT,
+        region_info = KARYOSCOPE_REGION_INFO
     output:
         tables = KARYOSCOPE_COHORT_TABLES
     log:
@@ -642,13 +687,17 @@ rule merge_karyoscope_cohort:
             f"--reference-values {input.reference_values}" if input.reference_values else ""
         ),
         reference_samples = ",".join(KARYOSCOPE_REFERENCE_SAMPLES),
-        max_deviation = KARYOSCOPE_MAX_DEVIATION
+        max_deviation = KARYOSCOPE_MAX_DEVIATION,
+        min_bin_ppm = KARYOSCOPE_MIN_BIN_PPM,
+        max_bin_mad = KARYOSCOPE_MAX_BIN_MAD
     shell:
         "python3 {params.script} cohort --inputs {input.tables}"
             " --feature-sets {params.feature_sets} --outdir {params.outdir}"
             " --database {params.database} --hierarchy {params.hierarchy}"
             " {params.reference_values}"
             " --reference-samples '{params.reference_samples}'"
+            " --region-info {input.region_info} --min-bin-ppm {params.min_bin_ppm}"
+            " --max-bin-mad {params.max_bin_mad}"
             " --max-deviation {params.max_deviation} &> {log}"
 
 

@@ -21,8 +21,10 @@ samples of the run): autosomes 2 copies, chrX 2 (from females), chrY 1 (males).
 """
 
 import argparse
+import bisect
 import collections
 import csv
+import math
 import pathlib
 import re
 import statistics
@@ -42,9 +44,10 @@ ARM_TABLE = "arm"
 
 # Sex call. With reference values: X copies rounded to a whole number (at most
 # X_COPY_TOLERANCE off), Y present from Y_PRESENT_COPIES, absent up to
-# Y_ABSENT_COPIES, in between ambiguous (e.g. mosaic loss of Y).
+# Y_ABSENT_COPIES, in between ambiguous (e.g. mosaic loss of Y). Y copies leave
+# out the variable Yq12 heterochromatin; normal males then sit at ~0.95-1.05.
 X_COPY_TOLERANCE = 0.25
-Y_PRESENT_COPIES = 0.5
+Y_PRESENT_COPIES = 0.7
 Y_ABSENT_COPIES = 0.1
 # Rough values (ppm of autosomal bp, chromosome set of HKS_CHM13v2_karyo_v2) for a
 # first sex call before reference values exist: only used to sort reference
@@ -84,6 +87,13 @@ TAIL_LABELS = ["none", NOVEL]
 ROOT = "categorized"
 RESOLUTION_LEVELS = ["most_specific", "intermediate", "top", ROOT, NOVEL, "other"]
 
+# GC correction: per sample, the running median of copies over the autosomal
+# bins sorted by GC (window: a GC_WINDOW_FRACTION-th of the bins, at least
+# GC_WINDOW_MIN) is the trend that every bin and band is divided by
+GC_WINDOW_FRACTION = 20
+GC_WINDOW_MIN = 51
+GC_MIN_BINS = 200
+
 
 def parse_args():
     """Parse the command line."""
@@ -107,6 +117,25 @@ def parse_args():
         "--reference-values",
         type=pathlib.Path,
         help="reference values file (SAMPLES.reference_values.tsv of a reference run)",
+    )
+    coh.add_argument(
+        "--region-info",
+        type=pathlib.Path,
+        help="<database>.region_info.tsv: GC, arm and exclusion per band and bin",
+    )
+    coh.add_argument(
+        "--min-bin-ppm",
+        type=float,
+        default=250.0,
+        help="bins expected below this share (ppm of autosomal bp) do not count "
+        "for chromosome and arm copies (too few unique k-mers)",
+    )
+    coh.add_argument(
+        "--max-bin-mad",
+        type=float,
+        default=0.06,
+        help="flag a sample as noisy if its bins scatter more than this (median "
+        "absolute deviation of the GC-corrected bin copies from 2)",
     )
     coh.add_argument(
         "--hierarchy",
@@ -486,29 +515,229 @@ def bootstrap_sexes(shares):
     return sexes
 
 
-def sex_calls(shares, expected):
-    """Return {sample: X/Y copies and sex call}, from the reference values."""
-    exp = expected.get(CHROMOSOME_SET, {})
+def y_status(y_copies, share):
+    """Y status from Y copies, or from the bootstrap ppm values without them."""
+    if y_copies is None:
+        return y_status_from(
+            share[CHR_Y] * 1e6, BOOTSTRAP_Y_PRESENT_PPM, BOOTSTRAP_Y_ABSENT_PPM
+        )
+    return y_status_from(y_copies, Y_PRESENT_COPIES, Y_ABSENT_COPIES)
+
+
+# region info, GC correction
+
+
+def read_region_info(path):
+    """Return {feature_set: {label: info}} from <database>.region_info.tsv, {} if none."""  # noqa: E501
+    region = {}
+    if path is None or not path.is_file():
+        warn(
+            f"no region info ({path}): no GC correction, variable regions not "
+            "excluded, copies from shares as before"
+        )
+        return region
+    with open(path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            region.setdefault(row["feature_set"], {})[row["label"]] = {
+                "chrom": row["chrom"],
+                "arm": row["arm"],
+                "level": row["level"],
+                "gc": None if row["gc"] == "NA" else float(row["gc"]),
+                "excluded": row["excluded"] == "1",
+            }
+    return region
+
+
+def rank(values):
+    """Average ranks (1-based) of a list of numbers."""
+    order = sorted(range(len(values)), key=values.__getitem__)
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[order[k]] = (i + j) / 2 + 1
+        i = j + 1
+    return ranks
+
+
+def spearman(xs, ys):
+    """Spearman rank correlation of two equally long lists (0 for fewer than 3)."""
+    if len(xs) < 3:
+        return 0.0
+    rx, ry = rank(xs), rank(ys)
+    mx, my = statistics.fmean(rx), statistics.fmean(ry)
+    cov = sum((a - mx) * (b - my) for a, b in zip(rx, ry, strict=True))
+    var = math.sqrt(sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry))
+    return cov / var if var else 0.0
+
+
+class GcModel:
+    """A sample's copies-versus-GC trend (running median over its bins)."""
+
+    def __init__(self, points):
+        """Fit the trend to (gc, copies) points of autosomal, kept bins."""
+        points = sorted(points)
+        self.gcs = [gc for gc, _value in points]
+        values = [value for _gc, value in points]
+        half = max(GC_WINDOW_MIN, len(points) // GC_WINDOW_FRACTION) // 2
+        self.trend = [
+            statistics.median(values[max(0, i - half) : i + half + 1])
+            for i in range(len(points))
+        ]
+        self.rho = spearman(self.gcs, values)
+
+    def factor(self, gc):
+        """Factor that brings copies at this GC content back to the sample's level."""
+        if gc is None or not self.gcs:
+            return 1.0
+        i = bisect.bisect_left(self.gcs, gc)
+        if i <= 0:
+            level = self.trend[0]
+        elif i >= len(self.gcs):
+            level = self.trend[-1]
+        else:
+            x0, x1 = self.gcs[i - 1], self.gcs[i]
+            y0, y1 = self.trend[i - 1], self.trend[i]
+            level = y0 if x1 == x0 else y0 + (y1 - y0) * (gc - x0) / (x1 - x0)
+        return 2 / level if level > 0 else 1.0
+
+
+def kept_bin(info, expected, min_ppm):
+    """Return True for a bin that counts for the totals (not variable, enough k-mers)."""  # noqa: E501
+    return (
+        info is not None
+        and not info["excluded"]
+        and info["gc"] is not None
+        and expected is not None
+        and expected[0] * 1e6 >= min_ppm
+    )
+
+
+def median_or_none(values):
+    """Median of a list, None if it is empty."""
+    return statistics.median(values) if values else None
+
+
+def sample_dosage(sample_shares_, expected, region, bins_set, args):
+    """Return one sample's GC-corrected copies per bin, band, arm and chromosome.
+
+    Without region info or a bins set: no GC correction, chromosome and arm
+    copies from the shares of the chromosome set and the cytoband labels.
+    """
+    bins_exp = expected.get(bins_set, {}) if bins_set else {}
+    bins_info = region.get(bins_set, {}) if bins_set else {}
+    raw_bins = {
+        label: copies(share, bins_exp.get(label))
+        for label, share in sample_shares_.get(bins_set, {}).items()
+    }
+    points = [
+        (bins_info[label]["gc"], value)
+        for label, value in raw_bins.items()
+        if value is not None
+        and parse_bin(label)[0] in AUTOSOMES
+        and kept_bin(bins_info.get(label), bins_exp.get(label), args.min_bin_ppm)
+    ]
+    use_bins = bool(region) and len(points) >= GC_MIN_BINS
+    if region and not use_bins:
+        warn(f"only {len(points)} usable autosomal bins: no GC correction")
+    model = GcModel(points if use_bins else [])
+
+    bins, kept = {}, {}
+    for label, value in raw_bins.items():
+        info = bins_info.get(label)
+        if value is None:
+            bins[label] = None
+            continue
+        bins[label] = value * model.factor(info["gc"] if info else None)
+        kept[label] = kept_bin(info, bins_exp.get(label), args.min_bin_ppm)
+
+    band_info = region.get(CYTOBAND_SET, {})
+    band_exp = expected.get(CYTOBAND_SET, {})
+    bands = {
+        label: (
+            None
+            if copies(share, band_exp.get(label)) is None
+            else copies(share, band_exp.get(label))
+            * model.factor(band_info.get(label, {}).get("gc"))
+        )
+        for label, share in sample_shares_.get(CYTOBAND_SET, {}).items()
+    }
+
+    chrom, arm = {}, {}
+    if use_bins:
+        per_chrom, per_arm = (
+            collections.defaultdict(list),
+            collections.defaultdict(list),
+        )
+        for label, value in bins.items():
+            if value is not None and kept.get(label):
+                per_chrom[parse_bin(label)[0]].append(value)
+                per_arm[bins_info[label]["arm"]].append(value)
+        chrom = {c: median_or_none(per_chrom.get(c, [])) for c in AUTOSOMES + [CHR_X]}
+        arm = {a: median_or_none(per_arm.get(a, [])) for a in ARMS}
+        # Y: few unique bins, so from its bands, without the variable ones (Yq12)
+        y_labels = [
+            lb
+            for lb in sample_shares_.get(CYTOBAND_SET, {})
+            if parse_cytoband(lb)
+            and parse_cytoband(lb)[0] == CHR_Y
+            and lb in band_info
+            and not band_info[lb]["excluded"]
+        ]
+        y_exp = sum(band_exp[lb][0] for lb in y_labels if lb in band_exp)
+        y_obs = sum(
+            sample_shares_[CYTOBAND_SET][lb] * model.factor(band_info[lb]["gc"])
+            for lb in y_labels
+        )
+        chrom[CHR_Y] = y_obs / y_exp if y_exp else None
+        residuals = [
+            abs(bins[lb] - 2)
+            for lb, ok in kept.items()
+            if ok and parse_bin(lb)[0] in AUTOSOMES
+        ]
+        bin_mad = median_or_none(residuals)
+    else:
+        chrom_share = sample_shares_.get(CHROMOSOME_SET, {})
+        chrom_exp = expected.get(CHROMOSOME_SET, {})
+        chrom = {
+            c: copies(chrom_share.get(c, 0.0), chrom_exp.get(c)) for c in CHROMOSOMES
+        }
+        arm_share = sample_shares_.get(ARM_TABLE, {})
+        arm_exp = expected.get(ARM_TABLE, {})
+        arm = {a: copies(arm_share.get(a, 0.0), arm_exp.get(a)) for a in ARMS}
+        bin_mad = None
+    return {
+        "chrom": chrom,
+        "arm": arm,
+        "bands": bands,
+        "bins": bins,
+        "kept": kept,
+        "gc_rho": model.rho if use_bins else None,
+        "bin_mad": bin_mad,
+        "gc_corrected": use_bins,
+    }
+
+
+def sex_calls(shares, dosage):
+    """Return {sample: X/Y copies and sex call} from the samples' dosage values."""
     calls = {}
     for sample, per_table in shares.items():
         share = per_table.get(CHROMOSOME_SET)
         if share is None:
             continue
-        x_copies = copies(share[CHR_X], exp.get(CHR_X))
+        x_copies = dosage[sample]["chrom"].get(CHR_X)
         if x_copies is None:
             x_copies = 2 * share[CHR_X] * 1e6 / BOOTSTRAP_X_DIPLOID_PPM
-        y_copies = copies(share[CHR_Y], exp.get(CHR_Y))
-        if y_copies is None:
-            y_status = y_status_from(
-                share[CHR_Y] * 1e6, BOOTSTRAP_Y_PRESENT_PPM, BOOTSTRAP_Y_ABSENT_PPM
-            )
-        else:
-            y_status = y_status_from(y_copies, Y_PRESENT_COPIES, Y_ABSENT_COPIES)
-        sex_chromosomes, inferred_sex = call_sex_chromosomes(x_copies, y_status)
+        y_copies = dosage[sample]["chrom"].get(CHR_Y)
+        status = y_status(y_copies, share)
+        sex_chromosomes, inferred_sex = call_sex_chromosomes(x_copies, status)
         calls[sample] = {
             "x_copies": x_copies,
             "y_copies": y_copies,
-            "y_status": y_status,
+            "y_status": status,
             "sex_chromosomes": sex_chromosomes,
             "inferred_sex": inferred_sex,
         }
@@ -518,22 +747,28 @@ def sex_calls(shares, expected):
 # dosage tables
 
 
-def write_chromosome_dosage(data, calls, shares, expected, args, path):
-    """Write per-sample copies per chromosome, sex call and flags."""
-    exp = expected.get(CHROMOSOME_SET, {})
+def qc_status(values, args):
+    """'ok', 'noisy' (bins scatter more than --max-bin-mad) or 'NA'."""
+    if values["bin_mad"] is None:
+        return "NA"
+    return "noisy" if values["bin_mad"] > args.max_bin_mad else "ok"
+
+
+def write_chromosome_dosage(data, calls, dosage, args, path):
+    """Write per-sample copies per chromosome, sex call, QC and flags."""
     header = [
         "sample", "total_bp", "autosomal_bp", "autosomal_fraction", "novel_fraction",
         *(f"{c}_copies" for c in AUTOSOMES), "chrX_copies", "chrY_copies",
-        "sex_chromosomes", "inferred_sex", "flags",
+        "sex_chromosomes", "inferred_sex", "gc_rho", "bin_mad", "qc", "flags",
     ]  # fmt: skip
     rows = []
     for sample in sorted(calls):
         counts = data[sample].get(CHROMOSOME_SET, {})
         total = sum(counts.values())
         autosomal = sum(counts.get(c, 0) for c in AUTOSOMES)
-        share = shares[sample][CHROMOSOME_SET]
+        values = dosage[sample]
+        auto = {c: values["chrom"].get(c) for c in AUTOSOMES}
         m = calls[sample]
-        auto = {c: copies(share[c], exp.get(c)) for c in AUTOSOMES}
         flags = [
             f"{c}:{v:.2f}"
             for c, v in auto.items()
@@ -544,78 +779,99 @@ def write_chromosome_dosage(data, calls, shares, expected, args, path):
                 f"sex:{m['sex_chromosomes']}(chrX_copies={fmt(m['x_copies'], 2)},"
                 f"chrY_copies={fmt(m['y_copies'], 2)},y={m['y_status']})"
             )
+        qc = qc_status(values, args)
+        if qc == "noisy":
+            flags.insert(0, f"qc:noisy(bin_mad={values['bin_mad']:.3f})")
         rows.append([
             sample, total, autosomal, fmt(autosomal / total, 6),
             fmt(counts.get(NOVEL, 0) / total, 6),
             *(fmt(auto[c], 2) for c in AUTOSOMES),
             fmt(m["x_copies"], 2), fmt(m["y_copies"], 2),
-            m["sex_chromosomes"], m["inferred_sex"], ";".join(flags) if flags else ".",
-        ])  # fmt: skip
-    write_tsv(path, header, rows)
-
-
-def write_arm_dosage(shares, expected, args, path):
-    """Write per-sample copies per arm (X/Y relative to the expected sex) and flags."""
-    exp = expected.get(ARM_TABLE, {})
-    header = ["sample", *(f"{a}_copies" for a in ARMS), "flags"]
-    rows = []
-    for sample in sorted(shares):
-        share = shares[sample].get(ARM_TABLE, {})
-        values = {a: copies(share.get(a, 0.0), exp.get(a)) for a in ARMS}
-        flags = [
-            f"{a}:{values[a]:.2f}"
-            for a in ARMS
-            if not a.startswith(("X", "Y"))
-            and flag(values[a], 2, args.max_deviation) != "."
-        ]
-        rows.append([
-            sample,
-            *(fmt(values[a], 2) for a in ARMS),
+            m["sex_chromosomes"], m["inferred_sex"],
+            fmt(values["gc_rho"], 3), fmt(values["bin_mad"], 3), qc,
             ";".join(flags) if flags else ".",
         ])  # fmt: skip
     write_tsv(path, header, rows)
 
 
-def write_cytoband_dosage(shares, expected, args, path):
-    """Write a long table: one row per sample and band, with copies and flag."""
-    exp = expected.get(CYTOBAND_SET, {})
-    labels = sorted(
-        {lb for s in shares.values() for lb in s.get(CYTOBAND_SET, {})} | set(exp),
-        key=cytoband_key,
-    )
+def write_arm_dosage(dosage, args, path):
+    """Write per-sample copies per arm (NA where all of an arm is variable) and flags."""  # noqa: E501
+    header = ["sample", *(f"{a}_copies" for a in ARMS), "flags"]
     rows = []
-    for sample in sorted(shares):
-        share = shares[sample].get(CYTOBAND_SET, {})
-        for label in labels:
-            chrom, arm, _band = parse_cytoband(label)
-            value = copies(share.get(label, 0.0), exp.get(label))
-            mark = flag(value, 2, args.max_deviation) if chrom in AUTOSOMES else "."
-            rows.append([
-                sample, chrom, f"{chrom.removeprefix('chr')}{arm}", label,
-                fmt(value, 2), mark,
-            ])  # fmt: skip
-    header = ["sample", "chrom", "arm", "band", "copies", "flag"]
+    for sample in sorted(dosage):
+        values = dosage[sample]["arm"]
+        flags = [
+            f"{a}:{values[a]:.2f}"
+            for a in ARMS
+            if not a.startswith(("X", "Y"))
+            and flag(values.get(a), 2, args.max_deviation) != "."
+        ]
+        rows.append([
+            sample,
+            *(fmt(values.get(a), 2) for a in ARMS),
+            ";".join(flags) if flags else ".",
+        ])  # fmt: skip
     write_tsv(path, header, rows)
 
 
-def write_bins_dosage(shares, expected, feature_set, args, path):
+def write_cytoband_dosage(dosage, expected, region, args, path):
+    """Write a long table: one row per sample and band, with copies and flag."""
+    exp = expected.get(CYTOBAND_SET, {})
+    info = region.get(CYTOBAND_SET, {})
+    labels = sorted(
+        {lb for d in dosage.values() for lb in d["bands"] if parse_cytoband(lb)}
+        | {lb for lb in exp if parse_cytoband(lb)},
+        key=cytoband_key,
+    )
+    rows = []
+    for sample in sorted(dosage):
+        bands = dosage[sample]["bands"]
+        for label in labels:
+            chrom, arm, _band = parse_cytoband(label)
+            value = bands.get(label, 0.0 if label in exp else None)
+            band = info.get(label, {})
+            excluded = band.get("excluded", False)
+            level = band.get("level", "NA")
+            mark = (
+                flag(value, 2, args.max_deviation)
+                if chrom in AUTOSOMES and not excluded and level != "coarse"
+                else "."
+            )
+            rows.append([
+                sample, chrom, f"{chrom.removeprefix('chr')}{arm}", label,
+                level, "yes" if excluded else "no", fmt(value, 2), mark,
+            ])  # fmt: skip
+    header = ["sample", "chrom", "arm", "band", "level", "excluded", "copies", "flag"]
+    write_tsv(path, header, rows)
+
+
+def write_bins_dosage(dosage, expected, region, feature_set, args, path):
     """Write a long table: one row per sample and bin, with copies and flag."""
     exp = expected.get(feature_set, {})
+    info = region.get(feature_set, {})
     labels = sorted(
-        {lb for s in shares.values() for lb in s.get(feature_set, {})} | set(exp),
+        {lb for d in dosage.values() for lb in d["bins"] if parse_bin(lb)}
+        | {lb for lb in exp if parse_bin(lb)},
         key=bin_key,
     )
     rows = []
-    for sample in sorted(shares):
-        share = shares[sample].get(feature_set, {})
+    for sample in sorted(dosage):
+        bins, kept = dosage[sample]["bins"], dosage[sample]["kept"]
         for label in labels:
             chrom, start, end = parse_bin(label)
-            value = copies(share.get(label, 0.0), exp.get(label))
-            mark = flag(value, 2, args.max_deviation) if chrom in AUTOSOMES else "."
+            value = bins.get(label)
+            used = kept.get(label, False)
+            mark = (
+                flag(value, 2, args.max_deviation)
+                if chrom in AUTOSOMES and used
+                else "."
+            )
+            gc = info.get(label, {}).get("gc")
             rows.append([
-                sample, chrom, start, end, fmt(value, 2), mark,
+                sample, chrom, start, end, fmt(gc, 3), "no" if used else "yes",
+                fmt(value, 2), mark,
             ])  # fmt: skip
-    header = ["sample", "chrom", "start", "end", "copies", "flag"]
+    header = ["sample", "chrom", "start", "end", "gc", "excluded", "copies", "flag"]
     write_tsv(path, header, rows)
 
 
@@ -752,30 +1008,43 @@ def summarize_cohort(args):
     if not sexes:
         warn("'chromosome' not annotated: no sex call, no X/Y reference values")
     expected, source = resolve_expectations(data, shares, sexes, args)
-    calls = sex_calls(shares, expected)
     write_expectations(
         outdir.joinpath("SAMPLES.reference_values.tsv"), expected, args.database, source
     )
 
+    region = read_region_info(args.region_info)
+    bins_sets = [fs for fs in feature_sets if is_bins_set(fs)]
+    if not bins_sets:
+        warn("no 'bins_*' set annotated: no GC correction, no bin dosage")
+    dosage = {
+        sample: sample_dosage(
+            shares[sample], expected, region, bins_sets[0] if bins_sets else None, args
+        )
+        for sample in shares
+    }
+    for sample in sorted(dosage):
+        values = dosage[sample]
+        print(
+            f"[summarize] {sample}: GC rho {fmt(values['gc_rho'], 3)}, "
+            f"bin MAD {fmt(values['bin_mad'], 3)}, QC {qc_status(values, args)}",
+            file=sys.stderr,
+        )
+
+    calls = sex_calls(shares, dosage)
     if calls:
         out = outdir.joinpath("SAMPLES.chromosome_dosage.tsv")
-        write_chromosome_dosage(data, calls, shares, expected, args, out)
+        write_chromosome_dosage(data, calls, dosage, args, out)
 
     if CYTOBAND_SET in feature_sets:
-        write_arm_dosage(
-            shares, expected, args, outdir.joinpath("SAMPLES.arm_dosage.tsv")
-        )
+        write_arm_dosage(dosage, args, outdir.joinpath("SAMPLES.arm_dosage.tsv"))
         out = outdir.joinpath("SAMPLES.cytoband_dosage.tsv")
-        write_cytoband_dosage(shares, expected, args, out)
+        write_cytoband_dosage(dosage, expected, region, args, out)
     else:
         warn("'cytoband' not annotated: skipping arm and band dosage")
 
-    bins_sets = [fs for fs in feature_sets if is_bins_set(fs)]
     for feature_set in bins_sets:
         out = outdir.joinpath(f"SAMPLES.{feature_set}_dosage.tsv")
-        write_bins_dosage(shares, expected, feature_set, args, out)
-    if not bins_sets:
-        warn("no 'bins_*' set annotated: skipping bin dosage")
+        write_bins_dosage(dosage, expected, region, feature_set, args, out)
 
     hierarchy = read_hierarchy(args.hierarchy)
     out = outdir.joinpath("SAMPLES.label_resolution.tsv")

@@ -11,10 +11,18 @@ Subcommands:
             nodes that k-mers shared between bands resolve to.
   bins      write a feature-set BED of fixed-size bins (labels chr1_0_1000000, ...)
             plus its hierarchy (bin -> chromosome -> categorized) from a .fai
+  region-info
+            write per band and per bin: coordinates, arm, GC content and whether
+            the region is excluded from the copy-number totals (variable
+            heterochromatin: centromeric and acrocentric-arm bands and gvar
+            bands such as 1q12, 9q12, 16q11.2, Yq12; a bin is excluded if more
+            than half of it lies in such bands). Used by karyoscope_summarize.py
+            for GC correction and exclusion.
 """
 
 import argparse
 import csv
+import gzip
 import logging
 import pathlib
 import re
@@ -24,6 +32,14 @@ ROOT = "categorized"
 BAND_RE = re.compile(r"^(\d+|X|Y)([pq])[\d.]+$")
 DEFAULT_PRIMARY = r"^chr(\d+|X|Y)$"
 CATEGORY_COLUMNS = ("chrom", "start", "end", "band", "level")
+# bands left out of the copy-number totals: their size varies a lot between
+# people (satellites, rDNA, heterochromatin), so they say little about dosage
+EXCLUDED_CATEGORIES = {"centromeric", "acrocentric"}
+EXCLUDED_STAINS = {"gvar", "acen", "stalk"}
+REGION_INFO_HEADER = [
+    "feature_set", "label", "chrom", "start", "end", "arm", "level", "gc",
+    "excluded", "reason",
+]  # fmt: skip
 
 LOG = logging.getLogger("feature_beds")
 
@@ -60,6 +76,14 @@ def parse_args():
         default=DEFAULT_PRIMARY,
         help="sequences to bin (default: chr1-22, chrX, chrY)",
     )
+
+    info = sub.add_parser("region-info", help="GC, arm and exclusion per band and bin")
+    info.add_argument("--fasta", required=True, type=pathlib.Path, help="(gzipped)")
+    info.add_argument("--categories", required=True, type=pathlib.Path)
+    info.add_argument("--bin-size", required=True, type=int, help="in bp")
+    info.add_argument("--bins-set", required=True, help="e.g. bins_1mb")
+    info.add_argument("--output", required=True, type=pathlib.Path)
+    info.add_argument("--primary-pattern", default=DEFAULT_PRIMARY)
     return parser.parse_args()
 
 
@@ -212,6 +236,101 @@ def make_bins(args):
     LOG.info("wrote %d bins of %d bp to %s", n_bins, args.bin_size, args.output)
 
 
+def read_fasta(path):
+    """Yield (name, upper-case sequence) per record of a (gzipped) FASTA."""
+    opener = gzip.open if path.suffix == ".gz" else open
+    name, chunks = None, []
+    with opener(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith(">"):
+                if name is not None:
+                    yield name, "".join(chunks)
+                name, chunks = line[1:].split()[0], []
+            else:
+                chunks.append(line.strip().upper())
+    if name is not None:
+        yield name, "".join(chunks)
+
+
+def gc_fraction(seq):
+    """GC share of the non-N bases of a sequence, None if there are none."""
+    acgt = len(seq) - seq.count("N")
+    if not acgt:
+        return None
+    return (seq.count("G") + seq.count("C")) / acgt
+
+
+def band_exclusion(row):
+    """Return the reason a band is excluded from the totals, or ''."""
+    if row["category"] in EXCLUDED_CATEGORIES:
+        return row["category"]
+    if row.get("gieStain") in EXCLUDED_STAINS:
+        return row["gieStain"]
+    return ""
+
+
+def read_band_rows(path):
+    """Return {chrom: [band rows with int coordinates and exclusion reason]}."""
+    bands = {}
+    with open(path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            row["start"], row["end"] = int(row["start"]), int(row["end"])
+            row["reason"] = band_exclusion(row)
+            bands.setdefault(row["chrom"], []).append(row)
+    return bands
+
+
+def excluded_bp(rows, start, end):
+    """Bp of [start, end) covered by excluded fine-level bands."""
+    covered = 0
+    for row in rows:
+        if row["level"] == "fine" and row["reason"]:
+            covered += max(0, min(end, row["end"]) - max(start, row["start"]))
+    return covered
+
+
+def make_region_info(args):
+    """Write GC, arm and exclusion per band and per bin."""
+    bands = read_band_rows(args.categories)
+    primary = re.compile(args.primary_pattern)
+    out_rows = []
+    for chrom, seq in read_fasta(args.fasta):
+        if not primary.match(chrom):
+            continue
+        rows = bands.get(chrom, [])
+        p_end = max(
+            (r["end"] for r in rows if BAND_RE.match(r["band"]) and "p" in r["band"]),
+            default=0,
+        )
+        for row in rows:
+            match = BAND_RE.match(row["band"])
+            gc = gc_fraction(seq[row["start"] : row["end"]])
+            out_rows.append([
+                "cytoband", row["band"], chrom, row["start"], row["end"],
+                f"{match.group(1)}{match.group(2)}" if match else "",
+                row["level"], "NA" if gc is None else f"{gc:.4f}",
+                1 if row["reason"] else 0, row["reason"] or ".",
+            ])  # fmt: skip
+        name = chrom.removeprefix("chr")
+        for start in range(0, len(seq), args.bin_size):
+            end = min(start + args.bin_size, len(seq))
+            gc = gc_fraction(seq[start:end])
+            share = excluded_bp(rows, start, end) / (end - start)
+            arm = f"{name}{'p' if (start + end) / 2 < p_end else 'q'}" if p_end else ""
+            out_rows.append([
+                args.bins_set, f"{chrom}_{start}_{end}", chrom, start, end, arm,
+                "bin", "NA" if gc is None else f"{gc:.4f}",
+                1 if share > 0.5 else 0,
+                f"variable_regions:{share:.2f}" if share > 0.5 else ".",
+            ])  # fmt: skip
+        LOG.info("%s done", chrom)
+    with open(args.output, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(REGION_INFO_HEADER)
+        writer.writerows(out_rows)
+    LOG.info("wrote %d regions to %s", len(out_rows), args.output)
+
+
 def main():
     """Dispatch to the chosen subcommand."""
     logging.basicConfig(
@@ -220,6 +339,8 @@ def main():
     args = parse_args()
     if args.command == "cytoband":
         make_cytoband(args)
+    elif args.command == "region-info":
+        make_region_info(args)
     else:
         make_bins(args)
 

@@ -45,8 +45,10 @@ first run only (no reference values file):
 per sample (FASTQ, downsampled):
   run_karyoscope_annotate      one smoothed BED per FASTQ and feature set
   summarize_karyoscope_sample  annotated bp per label and feature set
+once per database:
+  karyoscope_region_info       GC, arm and variable regions per band and bin
 cohort:
-  merge_karyoscope_cohort      composition and dosage tables
+  merge_karyoscope_cohort      GC-corrected composition, dosage and QC tables
 ```
 
 ## Feature sets
@@ -94,7 +96,7 @@ All in `results/karyotyping/karyoscope/`:
 
 | File | Content |
 |---|---|
-| `SAMPLES.chromosome_dosage.tsv` | per sample: copies per autosome, X and Y, sex call, flags |
+| `SAMPLES.chromosome_dosage.tsv` | per sample: copies per autosome, X and Y, sex call, GC bias, QC, flags |
 | `SAMPLES.arm_dosage.tsv` | per sample: copies per arm (incl. X and Y), flags |
 | `SAMPLES.cytoband_dosage.tsv` | long format, per sample and band: copies, flag |
 | `SAMPLES.bins_1mb_dosage.tsv` | long format, per sample and bin: start, end, copies, flag |
@@ -121,9 +123,29 @@ to the q-arm telomere; bins by position). `novel` comes last.
   normal genome shows for that label: autosomes 2 copies, chrX 2 copies (taken from female
   references), chrY 1 copy (from male references). So a female shows ~2 X copies and ~0 Y,
   a male ~1 X and ~1 Y, a trisomy 21 ~3 copies of chr21.
+- **GC correction** (per sample): sequencing over- or under-represents GC-rich DNA,
+  differently in every sample. The cohort step fits the sample's bin copies against the
+  bins' GC content (running median over the autosomal bins sorted by GC) and divides every
+  bin and band by that trend. Without it, GC-rich chromosomes (1, 17, 19, 22) or GC-poor
+  ones (4, 5, 13, 18) shift by up to ±0.5 copies in otherwise normal samples.
+- **variable regions are left out**: centromeric bands, the short arms of the acrocentric
+  chromosomes and `gvar` heterochromatin (1q12, 9q12, 16q11.2, Yq12) vary a lot in size
+  between people, so they say little about dosage. Bins more than half inside them, and
+  bins with few unique k-mers (expected below `min_bin_ppm`, default 250 ppm), don't count.
+- **chromosome and arm copies** are the median of their remaining GC-corrected bins; chrY
+  copies come from its bands without Yq12 (few unique bins). Band copies are GC-corrected
+  too; excluded bands are still listed, marked `excluded`, and never flagged.
 - **flag / flags**: `loss` / `gain` (or `5q:1.02`) where the copies deviate from the expected
   copies by more than `max_deviation` (default 0.2, i.e. below 1.6 or above 2.4 for
   autosomes). Only autosomes are flagged; X/Y are covered by the sex call.
+- **qc**: `noisy` if the GC-corrected autosomal bins scatter more than `max_bin_mad` (median
+  absolute deviation from 2, default 0.06). Normal samples sit at ~0.01–0.04; `noisy`
+  samples (e.g. a library prep with strong fragment-level bias) give false gains and
+  losses of whole chromosome groups, so their flags should not be trusted.
+
+The GC content, arm and exclusion of every band and bin come from
+`local_ref/karyoscope/<database>.region_info.tsv`, which the rule `karyoscope_region_info`
+computes once from the genome FASTA and the cytoband categories (a few minutes).
 
 Where the expected shares come from, in order of preference:
 
@@ -136,10 +158,11 @@ Where the expected shares come from, in order of preference:
 
 Limits: tumour purity and subclonality dilute the signal (50 % tumour cells and one lost
 arm give ~1.5 copies instead of 1); copy-neutral loss of heterozygosity is invisible (counts
-only, no alleles); there is no GC correction, so single bins are noisier than arms, and data
-from a different lab than the reference can shift single chromosomes slightly (e.g. 1.95 or
-2.05). Whole chromosomes and arms are robust; single bands and bins are best read as runs of
-neighbouring bins.
+only, no alleles); the GC correction works on 1 Mb bins and doesn't remove bias at the
+scale of single fragments (such samples end up `qc=noisy`). In 8 normal test samples
+(simulated reference), chromosomes stayed within ±0.12 and arms within ±0.15 of 2, about
+0.3 % of the 1 Mb bins and 1.5 % of the bands were flagged. Whole chromosomes and arms are
+robust; single bands and bins are best read as runs of neighbouring bins.
 
 **`SAMPLES.chromosome_dosage.tsv`**:
 
@@ -151,24 +174,30 @@ neighbouring bins.
 | `chr1_copies` … `chr22_copies` | copies per autosome |
 | `chrX_copies` | ~2 for XX, ~1 for XY |
 | `chrY_copies` | ~0 for XX, ~1 for XY |
-| `sex_chromosomes` | X copies rounded (at most 0.25 off a whole number), Y present from 0.5 copies, absent up to 0.1: `XX`, `XY`, `X0`, `XXY`, `XXX`, … or `ambiguous` (e.g. Y between 0.1 and 0.5: mosaic loss of Y) |
+| `sex_chromosomes` | X copies rounded (at most 0.25 off a whole number), Y present from 0.7 copies, absent up to 0.1: `XX`, `XY`, `X0`, `XXY`, `XXX`, … or `ambiguous` (e.g. Y between 0.1 and 0.7: mosaic loss of Y; normal males sit at ~0.95–1.05) |
 | `inferred_sex` | `female` (XX), `male` (XY), `atypical`, `ambiguous` |
-| `flags` | autosomes off by more than `max_deviation` (e.g. `chr8:2.91`), plus `sex:<call>(...)` for anything other than XX/XY |
+| `gc_rho` | Spearman correlation of the bin copies with GC before correction (the sample's GC bias) |
+| `bin_mad` | median absolute deviation of the GC-corrected autosomal bins from 2 |
+| `qc` | `ok` or `noisy` (`bin_mad` above `max_bin_mad`) |
+| `flags` | `qc:noisy(...)` first if so, autosomes off by more than `max_deviation` (e.g. `chr8:2.91`), plus `sex:<call>(...)` for anything other than XX/XY |
 
 The sex call works on these copies. Without reference values (or with a reference lacking
 females or males), it falls back to rough built-in values for chrX and chrY; these also sort
 the reference samples into females and males when reference values are derived.
 
 **`SAMPLES.arm_dosage.tsv`**: one `<arm>_copies` column per arm (`1p_copies` …
-`Yq_copies`), `flags` (e.g. `5q:1.02;17p:1.24`). An arm's value sums its bands and band groups;
-k-mers that could only be placed to the chromosome count for no arm (the same in samples and
-reference, so the copies stay comparable). The short arms of the acrocentric chromosomes (13p, 14p, 15p, 21p,
-22p) are mostly rDNA and satellites, which vary a lot between people anyway.
+`Yq_copies`), `flags` (e.g. `5q:1.02;17p:1.24`). An arm's value is the median of its
+GC-corrected bins. The short arms of the acrocentric chromosomes (13p, 14p, 15p, 21p, 22p)
+are almost entirely variable sequence (rDNA, satellites) and come out `NA`.
 
-**`SAMPLES.cytoband_dosage.tsv`**: `sample`, `chrom`, `arm`, `band`, `copies`, `flag`. Rows with a band-group label (`5q31`) hold k-mers that could only be placed to that
-group.
+**`SAMPLES.cytoband_dosage.tsv`**: `sample`, `chrom`, `arm`, `band`, `level` (`fine`: a band;
+`coarse`: a band group such as `5q31`, holding only k-mers that could be placed to the group,
+a tiny share and never flagged), `excluded` (variable region, never flagged), `copies`,
+`flag`.
 
-**`SAMPLES.bins_1mb_dosage.tsv`**: `sample`, `chrom`, `start`, `end`, `copies`, `flag`. The last bin of each chromosome is shorter.
+**`SAMPLES.bins_1mb_dosage.tsv`**: `sample`, `chrom`, `start`, `end`, `gc`, `excluded`
+(variable region or too few unique k-mers; not counted, never flagged), `copies`, `flag`. The
+last bin of each chromosome is shorter.
 
 **`SAMPLES.label_resolution.tsv`**: one row per sample; per feature set `<set>_total_bp` and
 the share of annotated bp at each level of the database hierarchy:
@@ -374,6 +403,12 @@ karyoscope:
   # flag copies that deviate from the expected copies by more than this
   # fraction (0.2: autosomes below 1.6 or above 2.4)
   max_deviation: 0.2
+  # bins expected below this share (ppm of the autosomal bp) have too few unique
+  # k-mers and don't count for chromosome and arm copies
+  min_bin_ppm: 250
+  # flag a sample as noisy if its GC-corrected bins scatter more than this
+  # (median absolute deviation from 2 copies; normal samples ~0.01-0.04)
+  max_bin_mad: 0.06
 ```
 
 `bin_size_mb: 1` makes the bin set `bins_1mb`; another size gives e.g. `bins_5mb` (then also
@@ -413,19 +448,19 @@ real (downsampled) data has run.
 ## Checks after the first cohort
 
 - `inferred_sex` against the sample metadata (also a sample-swap test). `ambiguous` with
-  `chrY_copies` between 0.1 and 0.5 is usually mosaic loss of Y (common in older men).
-- Autosome and arm copies of normal samples should sit within ~±0.1 of 2. If they're
-  noisier, the downsampling is too strong; if single chromosomes are shifted in all samples,
-  the lab differs a lot from the reference data (use normal samples of the run as
-  `reference_samples`).
+  `chrY_copies` between 0.1 and 0.7 is usually mosaic loss of Y (common in older men).
+- `qc`: `noisy` samples (high `bin_mad`) give unreliable copies; look at them separately.
+- Autosome and arm copies of `ok` samples should sit within ~±0.1 of 2. If single
+  chromosomes are shifted the same way in all samples, the lab differs from the reference
+  data (use normal samples of the run as `reference_samples`).
 - `novel_fraction` outliers: contamination or low quality.
 
 ## Moving to another server
 
 The KaryoScope rules use no conda envs and no wrappers, only the container. A new server
 needs Snakemake, Apptainer (compute nodes and the node Snakemake runs on), the `.sif` and
-`local_ref/karyoscope/` (copy as is; `installed.json` stores the database folder relative to
-its root). It needs no internet and no conda mirror. Then adjust `karyoscope.container`, the
+`local_ref/karyoscope/` (copy as is, including `sources/` for the region info; `installed.json`
+stores the database folder relative to its root). It needs no internet and no conda mirror. Then adjust `karyoscope.container`, the
 sample sheet paths, the profile (absolute script paths, account) and the `--bind` paths.
 If finished results move along, run once with `--rerun-triggers mtime` so changed paths in
 `params` don't trigger reruns.
